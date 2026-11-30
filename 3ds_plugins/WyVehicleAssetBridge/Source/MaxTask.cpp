@@ -51,7 +51,7 @@ void WyMaxTaskRunner::Start(HWND owner, HWND host, const std::wstring& title,
         RECT ownerRect{};
         GetWindowRect(owner, &ownerRect);
         const int width = Scale(owner, 410), height = Scale(owner, 103);
-        dialog_ = CreateWindowExW(WS_EX_TOOLWINDOW, ProgressClass, title.c_str(), WS_POPUP | WS_CAPTION | WS_CLIPCHILDREN,
+        dialog_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, ProgressClass, title.c_str(), WS_POPUP | WS_CAPTION | WS_CLIPCHILDREN,
                                   (ownerRect.left + ownerRect.right - width) / 2, (ownerRect.top + ownerRect.bottom - height) / 2,
                                   width, height, owner, nullptr, module, this);
     }

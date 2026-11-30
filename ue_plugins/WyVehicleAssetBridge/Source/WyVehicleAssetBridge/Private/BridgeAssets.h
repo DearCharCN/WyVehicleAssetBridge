@@ -20,6 +20,34 @@ inline bool WyHullFaceNormal(const FVector& A, const FVector& B, const FVector& 
 TSharedPtr<FJsonObject> WyHandleAssets(const TSharedPtr<FJsonObject> &Request);
 TSharedPtr<FJsonObject> WyBuildVehicleHulls(const TSharedPtr<FJsonObject> &Request);
 
+inline constexpr TCHAR WyHullPrefix[] = TEXT("BodyCollider/");
+inline bool WyIsHullId(const FString& Id)
+{
+    return Id.StartsWith(WyHullPrefix, ESearchCase::CaseSensitive);
+}
+
+struct FWyAssetReadScope
+{
+    TSet<FString> ItemIds;
+    FString Package;
+    TOptional<int32> Lod;
+    bool bFullVehicle = false;
+};
+
+// All access to live assets, including Step, belongs to the game thread.
+// An empty selection reads nothing. A missing selected ID is absent from items.
+class IWyVehicleReadJob
+{
+  public:
+    virtual ~IWyVehicleReadJob() = default;
+    virtual bool Step(double DeadlineSeconds) = 0;
+    virtual TSharedPtr<FJsonObject> GetResult() const = 0;
+};
+TUniquePtr<IWyVehicleReadJob> WyBeginVehicleRead(const TSharedPtr<FJsonObject>& Request,
+                                                 const FWyAssetReadScope& Scope);
+TSharedPtr<FJsonObject> WyReadVehicleItems(const TSharedPtr<FJsonObject>& Request, const FWyAssetReadScope& Scope);
+bool WyVehicleLodStamps(UObject* LoadedAsset, TArray<FString>& OrderedLodIds, FString& SharedSignature);
+
 // Scene nodes and wheel component names use the logical part; only UE assets carry SM_.
 inline FString WyStaticMeshPartName(FString AssetName)
 {

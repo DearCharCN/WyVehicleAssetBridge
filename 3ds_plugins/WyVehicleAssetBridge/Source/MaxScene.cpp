@@ -2,6 +2,7 @@
 #include <Windows.h>
 #include <max.h>
 #include <geom/dpoint3.h>
+#include <geom/dmatrix3.h>
 #include <triobj.h>
 #include <stdmat.h>
 #include <iparamb2.h>
@@ -28,6 +29,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -37,6 +39,7 @@ constexpr TimeValue ReferenceTime = 0;
 const Class_ID BridgeId(0x13ed76a5, 0x681c4bd2);
 constexpr DWORD TangentChunk = 0x57595431;
 constexpr DWORD MaterialChunk = 0x57594D31;
+constexpr std::string_view HullIdPrefix = "BodyCollider/";
 constexpr wchar_t ColliderModeProperty[] = L"WY.BodyColliderMode";
 constexpr wchar_t ColliderHeightProperty[] = L"WY.BodyColliderWorldZCm";
 constexpr wchar_t ColliderSimplificationProperty[] = L"WY.BodyColliderSimplification";
@@ -236,10 +239,25 @@ Json NodeKey(INode *node)
     return {{"handle", node->GetHandle()}, {"name", Utf8(node->GetName())},
             {"parent", node->GetParentNode()->GetHandle()}};
 }
+const Json *FindHullKey(const Json &children, const std::string &name)
+{
+    const auto wanted = Wide(name);
+    const Json *result = nullptr;
+    for (const auto &child : children)
+    {
+        const auto &candidate = child.at("name").get_ref<const std::string &>();
+        if (CompareStringOrdinal(Wide(candidate).c_str(), -1, wanted.c_str(), -1, TRUE) != CSTR_EQUAL)
+            continue;
+        Require(candidate == name && !result, "BodyCollider 下的名称重复或仅大小写不同：" + name);
+        result = &child;
+    }
+    return result;
+}
 INode *ResolveNode(const Json &key)
 {
     auto *node = GetCOREInterface()->GetINodeByHandle(key.at("handle").get<ULONG>());
-    Require(node && node->GetParentNode() && NodeKey(node) == key, "Max scene changed during reading; compare again");
+    if (!node || !node->GetParentNode() || NodeKey(node) != key)
+        throw WyMaxSceneChanged("正在读取的 Max 节点已改变，请重新比对。");
     return node;
 }
 Json SelectionKey(INode *node)
@@ -1035,7 +1053,24 @@ bool CollisionFacesPointOut(const Mesh &mesh)
     return true;
 }
 
-TriObject *BuildMesh(const Json &data, const Matrix3 &objectFrame, MeshKind kind)
+DMatrix3 DoubleInverse(const Matrix3 &m)
+{
+    return Inverse(DMatrix3(DPoint3(m.GetRow(0)), DPoint3(m.GetRow(1)), DPoint3(m.GetRow(2)), DPoint3(m.GetRow(3))));
+}
+void SetLocalHullPositions(Mesh &mesh, const Json &positions, const Matrix3 &positionFrame)
+{
+    // Invert the same local-to-centimetres mapping as CaptureMesh, with
+    // double intermediates until storing Max's single-precision vertex.
+    const auto toLocal = DoubleInverse(positionFrame);
+    for (int i = 0; i < mesh.getNumVerts(); ++i)
+    {
+        PaintProgress(i);
+        mesh.verts[i] = static_cast<Point3>(CollisionPoint(positions[i]) * toLocal);
+    }
+    mesh.InvalidateGeomCache();
+}
+TriObject *BuildMesh(const Json &data, const Matrix3 &objectFrame, MeshKind kind,
+                     const Matrix3 *collisionPositionFrame = nullptr)
 {
     auto *tri = CreateNewTriObject();
     Require(tri != nullptr, "Cannot allocate mesh");
@@ -1047,7 +1082,9 @@ TriObject *BuildMesh(const Json &data, const Matrix3 &objectFrame, MeshKind kind
     Matrix3 inverse = Invert(objectFrame);
     const bool flip = ReverseFaceOrder(objectFrame, kind);
     const int order[2][3] = {{0, 1, 2}, {0, 2, 1}};
-    if (kind == MeshKind::Collision)
+    if (collisionPositionFrame)
+        SetLocalHullPositions(mesh, data.at("positions"), *collisionPositionFrame);
+    else if (kind == MeshKind::Collision)
         SetCollisionPositions(mesh, data.at("positions"), Cm(), DPoint3(0.0, 0.0, 0.0));
     else
     {
@@ -1445,43 +1482,116 @@ void WriteMesh(const Json &item, const Matrix3 &frame)
     }
     CacheTangents(node, frame, kind, item.at("data"));
 }
-void WritePhysics(const Json &data, const Matrix3 &frame)
+// Thin faces far from the local origin sometimes need different storage units
+// or a nearer origin. The offset belongs to the mesh; child nodes, the artist's
+// pivot and its transform controller stay exactly where they were.
+class HullOffsetRestore final : public RestoreObj
 {
-    INode *parent = Collider();
-    if (!parent)
-        parent = MakeGroup("BodyCollider", VehicleParent(), frame);
-    std::vector<INode *> old;
-    Walk(parent, [&](INode *n) { old.push_back(n); });
-    for (const auto &shape : data.at("shapes"))
+    ULONG handle;
+    ScaleValue oldScale, newScale;
+    Point3 oldPos, newPos;
+    void Apply(const ScaleValue &scale, const Point3 &pos)
     {
-        auto *tri = BuildMesh(shape, Matrix3(), MeshKind::Collision);
-        SingleRefMaker owner(tri);
-        Mesh &mesh = tri->GetMesh();
-        const auto name = shape.at("name").get<std::string>();
-        DPoint3 origin(0.0, 0.0, 0.0);
-        const bool useCm = !CollisionFacesPointOut(mesh);
-        if (useCm)
+        if (auto *node = GetCOREInterface()->GetINodeByHandle(handle))
         {
-            // Preserve shared edges and triangle IDs on very narrow facets.
-            // Change the mesh's coordinate frame instead of reversing individual faces.
-            const auto &points = shape.at("positions");
-            SetCollisionPositions(mesh, points, 1.0, origin);
+            PauseHold pause;
+            node->SetObjOffsetScale(scale);
+            node->SetObjOffsetPos(pos);
+            node->InvalidateTM();
+        }
+    }
+  public:
+    HullOffsetRestore(INode *node, double cm)
+        : handle(node->GetHandle()), oldScale(node->GetObjOffsetScale()), newScale(oldScale),
+          oldPos(node->GetObjOffsetPos()), newPos(oldPos)
+    {
+        newScale.s *= static_cast<float>(1.0 / cm);
+    }
+    void SetOrigin(Point3 pos) { newPos = pos; Redo(); }
+    void Restore(int) override { Apply(oldScale, oldPos); }
+    void Redo() override { Apply(newScale, newPos); }
+};
+void WriteHull(const Json &shape, INode *parent, const Matrix3 &frame, INode *existing)
+{
+    const auto &name = shape.at("name").get_ref<const std::string &>();
+    Matrix3 object, positionFrame;
+    if (existing)
+    {
+        Object *previous = existing->EvalWorldState(ReferenceTime).obj;
+        Require(previous && previous->CanConvertToType(triObjectClassID), "同名节点不是碰撞网格：" + name);
+        object = existing->GetObjectTM(ReferenceTime) * Invert(frame);
+        positionFrame = CollisionPositionFrame(existing, frame, object, Cm());
+    }
+    auto *tri = BuildMesh(shape, object, MeshKind::Collision, existing ? &positionFrame : nullptr);
+    SingleRefMaker owner(tri);
+    Mesh &mesh = tri->GetMesh();
+    if (existing)
+    {
+        if (!CollisionFacesPointOut(mesh))
+        {
+            const double cm = Cm();
+            const auto &positions = shape.at("positions");
+            auto update = [&] {
+                const auto relative = existing->GetObjectTM(ReferenceTime) * Invert(frame);
+                SetLocalHullPositions(mesh, positions, CollisionPositionFrame(existing, frame, relative, cm));
+            };
+            auto *offset = new HullOffsetRestore(existing, cm);
+            theHold.Put(offset);
+            offset->Redo();
+            update();
             if (!CollisionFacesPointOut(mesh))
             {
-                origin = CollisionPoint(points[0]);
-                SetCollisionPositions(mesh, points, 1.0, origin);
+                const auto nodeFrame = existing->GetNodeTM(ReferenceTime) * Invert(frame);
+                offset->SetOrigin(static_cast<Point3>((CollisionPoint(positions[0]) / cm) * DoubleInverse(nodeFrame)));
+                update();
                 Require(CollisionFacesPointOut(mesh),
                         "碰撞网格“" + name + "”含有 Max 单精度无法保留朝向的三角面。原碰撞已保留。");
             }
         }
-        INode *node = MakeNode(tri, name, parent, frame);
-        if (useCm)
+        ReplaceObject(existing, tri);
+        return;
+    }
+    DPoint3 origin(0.0, 0.0, 0.0);
+    const bool useCm = !CollisionFacesPointOut(mesh);
+    if (useCm)
+    {
+        // Preserve shared edges and triangle IDs on very narrow facets.
+        // Change the mesh's coordinate frame instead of reversing individual faces.
+        const auto &points = shape.at("positions");
+        SetCollisionPositions(mesh, points, 1.0, origin);
+        if (!CollisionFacesPointOut(mesh))
         {
-            const float unitsPerCm = static_cast<float>(1.0 / Cm());
-            node->SetObjOffsetScale(ScaleValue(Point3(unitsPerCm, unitsPerCm, unitsPerCm)));
-            node->SetObjOffsetPos(static_cast<Point3>(origin / Cm()));
+            origin = CollisionPoint(points[0]);
+            SetCollisionPositions(mesh, points, 1.0, origin);
+            Require(CollisionFacesPointOut(mesh),
+                    "碰撞网格“" + name + "”含有 Max 单精度无法保留朝向的三角面。原碰撞已保留。");
         }
     }
+    INode *node = MakeNode(tri, name, parent, frame);
+    if (useCm)
+    {
+        const float unitsPerCm = static_cast<float>(1.0 / Cm());
+        node->SetObjOffsetScale(ScaleValue(Point3(unitsPerCm, unitsPerCm, unitsPerCm)));
+        node->SetObjOffsetPos(static_cast<Point3>(origin / Cm()));
+    }
+}
+void WritePhysics(const Json &item, const Matrix3 &frame)
+{
+    INode *parent = Collider();
+    if (!parent)
+        parent = MakeGroup("BodyCollider", VehicleParent(), frame);
+    if (item.at("kind") == "physicsHull")
+    {
+        Json keys = Json::array();
+        Walk(parent, [&](INode *n) { keys.push_back(NodeKey(n)); });
+        const Json *target = FindHullKey(keys, item.at("name").get_ref<const std::string &>());
+        WriteHull(item.at("data"), parent, frame, target ? ResolveNode(*target) : nullptr);
+        return;
+    }
+    std::vector<INode *> old;
+    Walk(parent, [&](INode *n) { old.push_back(n); });
+    for (const auto &shape : item.at("data").at("shapes"))
+        WriteHull(shape, parent, frame, nullptr);
     for (auto it = old.rbegin(); it != old.rend(); ++it)
         Require(GetCOREInterface()->DeleteNode(*it, FALSE, TRUE) > 0, "Cannot remove old BodyCollider child");
 }
@@ -1835,6 +1945,33 @@ Json ReadIndexedNode(const WySceneCall &onMain, const Json &key, const std::stri
         allowCache = false;
     }
 }
+void ReadSelectedHulls(const WySceneCall &onMain, const Json &children, const Json &rows,
+                       const std::set<std::string> &ids, Json &items)
+{
+    for (auto it = ids.lower_bound(std::string(HullIdPrefix)); it != ids.end() && it->starts_with(HullIdPrefix); ++it)
+    {
+        const auto name = it->substr(HullIdPrefix.size());
+        Json payload;
+        const Json *child = nullptr;
+        try
+        {
+            child = FindHullKey(children, name);
+        }
+        catch (const std::runtime_error &e)
+        {
+            payload = {{"error", e.what()}, {"data", Json::object()}};
+        }
+        if (child)
+            payload = ReadIndexedNode(onMain, *child, "physics", rows);
+        if (!payload.contains("data"))
+            continue;
+        payload["id"] = *it;
+        payload["name"] = name;
+        payload["kind"] = "physicsHull";
+        payload["lod"] = 0;
+        items.push_back(std::move(payload));
+    }
+}
 Json RunHere(std::function<Json()> call)
 {
     return call();
@@ -1853,7 +1990,7 @@ nlohmann::json WyRunSceneCall(const std::function<Json()> &call, const std::func
     return call();
 }
 
-nlohmann::json WyReadScene(const WySceneCall &onMain, bool includeOutlineNodes)
+nlohmann::json WyReadSceneItems(const WySceneCall &onMain, bool includeOutlineNodes, const std::set<std::string> *ids)
 {
     const auto collectIndex = [includeOutlineNodes] { return SceneIndex(includeOutlineNodes); };
     const Json index = onMain(collectIndex);
@@ -1863,6 +2000,12 @@ nlohmann::json WyReadScene(const WySceneCall &onMain, bool includeOutlineNodes)
         result["outlineNodes"] = index.at("outlineNodes");
     for (const auto &part : index.at("parts"))
     {
+        if (ids && !ids->contains(part.at("id").get_ref<const std::string&>()))
+        {
+            if (part.at("kind") == "physics")
+                ReadSelectedHulls(onMain, part.at("children"), rows, *ids, result["items"]);
+            continue;
+        }
         const std::string kind = part.at("kind");
         Json payload;
         if (kind == "physics")
@@ -1886,8 +2029,63 @@ nlohmann::json WyReadScene(const WySceneCall &onMain, bool includeOutlineNodes)
             payload[key] = part.at(key);
         result["items"].push_back(std::move(payload));
     }
-    Require(index == onMain(collectIndex), "Max scene hierarchy or vehicle fields changed during reading; compare again");
+    if (index != onMain(collectIndex))
+        throw WyMaxSceneChanged("正在读取的 Max 场景层级或载具信息已改变，请重新比对。");
     return result;
+}
+nlohmann::json WyReadScene(const WySceneCall &onMain, bool includeOutlineNodes)
+{
+    return WyReadSceneItems(onMain, includeOutlineNodes, nullptr);
+}
+std::set<unsigned long> WySceneMaterialWatch::Poll(bool rebuildNodeList)
+{
+    MainThread();
+    std::map<unsigned long, std::uintptr_t> nodes;
+    decltype(bindings_) bindings;
+    std::set<std::uintptr_t> changedMaterials;
+    auto capture = [&](INode *node) {
+        Mtl *material = node->GetMtl();
+        const auto key = reinterpret_cast<std::uintptr_t>(material);
+        nodes[node->GetHandle()] = key;
+        if (!material || bindings.contains(key))
+            return;
+        auto &slots = bindings[key];
+        if (material->ClassID() == MULTI_MATERIAL_CLASS_ID)
+        {
+            // Max wraps out-of-range face IDs using the slot limit; sparse rows
+            // are enumerated by their actual assigned IDs in BoundMaterials.
+            slots.emplace_back(-2, std::to_string(material->NumSubMtls()));
+            for (const auto &[id, sub] : BoundMaterials(material, {}))
+                slots.emplace_back(id, Utf8(sub->GetName()));
+        }
+        else
+            slots.emplace_back(-1, Utf8(material->GetName()));
+        const auto previous = bindings_.find(key);
+        if (previous == bindings_.end() || previous->second != slots)
+            changedMaterials.insert(key);
+    };
+    if (!initialized_ || rebuildNodeList)
+        Walk(GetCOREInterface()->GetRootNode(), [&](INode *node) {
+            const std::wstring_view name(node->GetName());
+            if (name.starts_with(L"LOD") && name.find(L'_') != name.npos)
+                capture(node);
+        });
+    else
+        for (const auto &[handle, oldMaterial] : nodeMaterials_)
+            if (auto *node = GetCOREInterface()->GetINodeByHandle(handle))
+                capture(node);
+    std::set<unsigned long> dirty;
+    if (initialized_)
+        for (const auto &[handle, key] : nodes)
+        {
+            const auto old = nodeMaterials_.find(handle);
+            if (old == nodeMaterials_.end() || old->second != key || changedMaterials.contains(key))
+                dirty.insert(handle);
+        }
+    nodeMaterials_ = std::move(nodes);
+    bindings_ = std::move(bindings);
+    initialized_ = true;
+    return dirty;
 }
 nlohmann::json WyReadScene(const WySceneCall &onMain)
 {
@@ -2000,13 +2198,19 @@ void WyWriteScene(const nlohmann::json &items, const WySceneCall &commit, const 
         PaintProgress();
         std::string id = item.at("id"), name = item.at("name"), kind = item.at("kind");
         Require(ids.insert(id).second, "Duplicate batch target");
-        Require(id == name, "Item id must match its Max node name");
+        if (kind == "physicsHull")
+            Require(!name.empty() && id == std::string(HullIdPrefix) + name && item.at("data").at("name") == name,
+                    "Invalid collision child target");
+        else
+            Require(id == name, "Item id must match its Max node name");
         Wide(name);
         if (kind == "skeleton")
         {
             Require(id == "Root", "Invalid skeleton target");
             skeleton = &item.at("data");
         }
+        else if (kind == "physicsHull")
+            CheckMesh(item.at("data"), nullptr);
         else if (kind == "physics")
         {
             Require(id == "BodyCollider", "Invalid physics target");
@@ -2029,6 +2233,9 @@ void WyWriteScene(const nlohmann::json &items, const WySceneCall &commit, const 
             CheckMesh(item.at("data"), kind == "skeletalPart" ? &requiredBones : nullptr);
         }
     }
+    if (ids.contains("BodyCollider"))
+        for (const auto &id : ids)
+            Require(!id.starts_with(HullIdPrefix), "不能同时覆盖整组碰撞与其中的子网格。");
     commit([&] {
         MainThread();
         if (skeleton)
@@ -2047,8 +2254,8 @@ void WyWriteScene(const nlohmann::json &items, const WySceneCall &commit, const 
             if (item["kind"] == "staticMesh" || item["kind"] == "skeletalPart")
                 WriteMesh(item, frame);
         for (const auto &item : items)
-            if (item["kind"] == "physics")
-                WritePhysics(item["data"], frame);
+            if (item["kind"] == "physics" || item["kind"] == "physicsHull")
+                WritePhysics(item, frame);
         if (buildSettings)
         {
             SceneTextFields fields{{ColliderModeProperty, buildSettings->split ? L"split" : L"single"}};

@@ -3,11 +3,22 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 #include <nlohmann/json.hpp>
 
 // Runs one SDK callback on Max's main thread and waits for its result.
 using WySceneCall = std::function<nlohmann::json(std::function<nlohmann::json()>)>;
+class WyMaxSceneChanged : public std::runtime_error
+{
+  public:
+    using std::runtime_error::runtime_error;
+};
 // Scope a paint-only callback to one scheduled main-thread SDK call. The
 // callback must not pump input or dispatch commands while an undo hold is open.
 nlohmann::json WyRunSceneCall(const std::function<nlohmann::json()> &call,
@@ -18,6 +29,22 @@ nlohmann::json WyReadScene();
 nlohmann::json WyReadSceneContext();
 nlohmann::json WyReadScene(const WySceneCall &onMain);
 nlohmann::json WyReadScene(const WySceneCall &onMain, bool includeOutlineNodes);
+// A null filter reads every scope. An empty filter reads only the scene index.
+// BodyCollider requests the complete group; BodyCollider/<name> requests one
+// child mesh. If both are selected, the group covers the child.
+nlohmann::json WyReadSceneItems(const WySceneCall &onMain, bool includeOutlineNodes,
+                                const std::set<std::string> *ids);
+// Material renames do not reliably send node events. Poll shared material
+// bindings on the main thread without evaluating meshes or enumerating faces.
+class WySceneMaterialWatch
+{
+  public:
+    std::set<unsigned long> Poll(bool rebuildNodeList = false);
+  private:
+    std::map<unsigned long, std::uintptr_t> nodeMaterials_;
+    std::map<std::uintptr_t, std::vector<std::pair<int, std::string>>> bindings_;
+    bool initialized_ = false;
+};
 // These selection keys belong to the current Max scene and never go on the wire.
 void WyInvalidateSceneSelectionKeys();
 void WySelectSceneNode(const nlohmann::json &key);

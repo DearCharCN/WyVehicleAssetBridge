@@ -272,5 +272,7 @@ bool WySameScope(const Json& a, const Json& b, const std::string& vehicleName)
         return NamedItems(l.at("bones"), r.at("bones"), true);
     if (a.at("kind") == "physics")
         return NamedItems(l.at("shapes"), r.at("shapes"), false);
+    if (a.at("kind") == "physicsHull")
+        return l.at("name") == r.at("name") && Mesh(l, r);
     return Mesh(l, r, b.value("asset", ""), vehicleName);
 }

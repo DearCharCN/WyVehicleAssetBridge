@@ -10,6 +10,7 @@ using FWyMeshSlotScopes = TMap<FString, FWyLocalSlots>;
 extern const FName WyLocalFaceMaterialID;
 extern const FName WyUnassignedMaterialSlot;
 
+const FString& WySlotScopesText(UObject* Mesh);
 FWyMeshSlotScopes WyLoadSlotScopes(UObject* Mesh);
 void WyStoreSlotScopes(UObject* Mesh, const FWyMeshSlotScopes& Scopes);
 
@@ -25,6 +26,32 @@ struct FWyMeshSlotView
     TMap<FPolygonGroupID, int32> Groups;
     // Only populated for source groups split into chunks with different overrides.
     TMap<FTriangleID, int32> FaceOverrides;
+};
+
+class FWyMeshSlotReader
+{
+  public:
+    bool Step(UObject* Object, int32 Lod, const FMeshDescription& Description);
+    FWyMeshSlotView View;
+
+  private:
+    enum class EPass
+    {
+        Slots,
+        Sections,
+        ChunkFaces,
+        Groups,
+        SourceFaces,
+        Done
+    };
+    EPass Pass = EPass::Slots;
+    int32 Index = 0, GroupOrdinal = 0;
+    uint32 ChunkFace = 0;
+    TMap<int32, int32> Remap;
+    TSet<int32> SplitMaterials;
+    TMap<FIntVector4, int32> Chunks;
+    TMap<FPolygonGroupID, int32> SplitGroups;
+    TMap<FName, int32> ImportedSlots, DisplaySlots;
 };
 
 FWyMeshSlotView WyMeshSlotView(UObject* Object, int32 Lod, const FMeshDescription& Description);

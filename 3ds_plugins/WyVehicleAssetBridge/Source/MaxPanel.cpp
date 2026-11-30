@@ -9,6 +9,7 @@
 #include "BridgeClient.h"
 #include "MaxColliderPreview.h"
 #include "MaxScene.h"
+#include "MaxSceneChanges.h"
 #include <commctrl.h>
 #include <windowsx.h>
 #include <max.h>
@@ -38,6 +39,7 @@ using Json = nlohmann::json;
 constexpr wchar_t PanelClass[] = L"WyVehicleAssetBridge.NativePanel";
 constexpr wchar_t ColliderClass[] = L"WyVehicleAssetBridge.ColliderDialog";
 constexpr UINT RefreshMessage = WM_APP + 0x41;
+constexpr UINT_PTR PollTimer = 0x5759;
 enum class ConnectionRequest { None, Check, Reconnect };
 constexpr UINT CheckPointerExit = WM_APP + 0x42;
 constexpr UINT_PTR ListSubclassId = 0x57595641;
@@ -198,7 +200,7 @@ struct Node
     bool toUE = false, toMax = false;
     std::vector<size_t> children;
     bool Preview() const { return kind == "bone" || kind == "hull"; }
-    bool HasSelectButton() const { return Preview() || kind == "staticMesh" || kind == "skeletalPart"; }
+    bool HasSelectButton() const { return Preview() || kind == "physicsHull" || kind == "staticMesh" || kind == "skeletalPart"; }
 };
 struct VisibleNode
 {
@@ -219,6 +221,10 @@ class Panel final
   private:
     WyBridgeClient client_;
     WyMaxTaskRunner tasks_{client_};
+    std::unique_ptr<WyMaxSceneChanges> watcher_;
+    bool polling_ = false, rescanLocal_ = false;
+    std::set<std::string> dirtyLocal_;
+    std::function<void()> queuedAction_;
     bool refreshAfterCancel_ = false, sceneChanging_ = false;
     HWND window_ = nullptr, colliderWindow_ = nullptr;
     HWND connection_ = nullptr, reconnect_ = nullptr, projectPath_ = nullptr;
@@ -273,6 +279,7 @@ class Panel final
     void LayoutColliderDialog();
     void ResizeColliderDialog();
     void Refresh();
+    void Poll();
     void ParseSnapshot(const Json&);
     void PopulateFields();
     void UpdatePreview();
@@ -290,7 +297,8 @@ class Panel final
     void BuildCollision();
     void ApplyVehicle();
     void Operate(std::wstring label, std::function<void(const WyBridgeTask&)> operation = {},
-                 std::function<void()> onSuccess = {}, ConnectionRequest connection = ConnectionRequest::None);
+                 std::function<void()> onSuccess = {}, ConnectionRequest connection = ConnectionRequest::None,
+                 bool selectedOnly = false);
     void SetStatus(const std::wstring&);
     void OpenColliderDialog();
     void CloseColliderDialog();
@@ -446,8 +454,12 @@ void Panel::SceneChanging()
 {
     WyInvalidateSceneSelectionKeys();
     sceneChanging_ = true;
+    watcher_.reset();
+    queuedAction_ = {};
+    dirtyLocal_.clear();
+    rescanLocal_ = false;
     CloseColliderDialog();
-    if (busy_)
+    if (busy_ || polling_)
     {
         refreshAfterCancel_ = true;
         tasks_.Cancel();
@@ -456,7 +468,7 @@ void Panel::SceneChanging()
 void Panel::SceneChanged(bool replaced)
 {
     sceneChanging_ = false;
-    if (busy_)
+    if (busy_ || polling_)
     {
         refreshAfterCancel_ = true;
         tasks_.Cancel();
@@ -472,7 +484,7 @@ void Panel::SceneChanged(bool replaced)
         filteredCollapsed_.clear();
         anchor_ = focused_ = -1;
     }
-    if (!busy_ && window_ && IsWindowVisible(window_))
+    if (!busy_ && !polling_ && window_ && IsWindowVisible(window_))
         PostMessageW(window_, RefreshMessage, 0, 0);
 }
 void Panel::Show()
@@ -819,6 +831,72 @@ void Panel::Refresh()
 {
     Operate(L"重新比对");
 }
+
+void Panel::Poll()
+{
+    if (busy_ || polling_ || sceneChanging_ || !connected_ || !watcher_ || !IsWindowVisible(window_) || !client_.CanPoll())
+        return;
+    auto changes = watcher_->Drain();
+    rescanLocal_ |= changes.rescanAll;
+    for (const auto& row : nodes_)
+    {
+        if (!row.maxNode.is_object() || !row.maxNode.contains("handle") ||
+            !changes.handles.erase(row.maxNode.at("handle").get<unsigned long>()))
+            continue;
+        if (row.kind == "bone") dirtyLocal_.insert("Root");
+        else if (row.kind == "hull") dirtyLocal_.insert("BodyCollider");
+        else dirtyLocal_.insert(row.scopes.begin(), row.scopes.end());
+    }
+    // A transform controller can belong to a parent/helper without an outline row.
+    rescanLocal_ |= !changes.handles.empty();
+    auto snapshot = std::make_shared<Json>();
+    polling_ = true;
+    try
+    {
+        tasks_.Start(window_, GetCOREInterface()->GetMAXHWnd(), L"",
+            [this, snapshot, ids = dirtyLocal_, rescan = rescanLocal_](const WyBridgeTask& task)
+            { *snapshot = client_.Poll(task, ids, rescan); },
+            [this, snapshot](const std::string& error)
+            {
+                polling_ = false;
+                if (refreshAfterCancel_)
+                {
+                    refreshAfterCancel_ = false;
+                    if (!sceneChanging_ && IsWindowVisible(window_))
+                        PostMessageW(window_, RefreshMessage, 0, 0);
+                    return;
+                }
+                if (error.empty())
+                {
+                    dirtyLocal_.clear();
+                    rescanLocal_ = false;
+                    if (snapshot->is_object())
+                    {
+                        ParseSnapshot(*snapshot);
+                        BuildVisible();
+                        FillList();
+                        UpdateDetails();
+                        UpdateConnectionHeader();
+                        EnableControls();
+                    }
+                }
+                else
+                {
+                    connected_ = client_.CanPoll();
+                    UpdateConnectionHeader();
+                    EnableControls();
+                    SetStatus(Wide(error));
+                }
+                auto action = std::move(queuedAction_);
+                if (action && !sceneChanging_ && IsWindowVisible(window_)) action();
+            }, false);
+    }
+    catch (...)
+    {
+        polling_ = false;
+        throw;
+    }
+}
 void Panel::ParseSnapshot(const Json& snapshot)
 {
     if (!snapshot.is_object() || !snapshot.contains("rows") || !snapshot["rows"].is_array())
@@ -1097,6 +1175,8 @@ std::vector<std::string> Panel::ActionScopes(const std::vector<std::string>& can
     for (const auto& id : candidates)
         if (const auto* row = ScopeRow(id); row && CanSync(*row, toUE) && seen.insert(id).second)
             result.push_back(id);
+    if (seen.contains("BodyCollider"))
+        std::erase_if(result, [](const std::string& id) { return id.starts_with("BodyCollider/"); });
     return result;
 }
 std::vector<std::string> Panel::Eligible(bool toUE) const
@@ -1138,7 +1218,9 @@ std::wstring Panel::Scope(const Node& node) const
     if (node.theme == "skeleton")
         return L"Root 及其全部骨骼";
     if (node.kind == "hull")
-        return L"仅预览。整组同步请选中 BodyCollider 或碰撞体。";
+        return L"该节点仅供预览。整组同步请在 BodyCollider 行操作。";
+    if (node.kind == "physicsHull")
+        return L"BodyCollider / " + node.name + L"（单个凸包）";
     if (node.kind == "physics")
         return L"BodyCollider 下的整组碰撞形状";
     if (node.kind == "category")
@@ -1190,10 +1272,20 @@ void Panel::UpdateDetails()
     SetWindowTextW(details_, text.c_str());
 }
 void Panel::Operate(std::wstring label, std::function<void(const WyBridgeTask&)> operation, std::function<void()> onSuccess,
-                    ConnectionRequest connection)
+                    ConnectionRequest connection, bool selectedOnly)
 {
     if (busy_ || sceneChanging_)
         return;
+    if (polling_)
+    {
+        if (!queuedAction_ || connection == ConnectionRequest::Reconnect)
+            queuedAction_ = [this, label, operation, onSuccess, connection, selectedOnly]
+                { Operate(label, operation, onSuccess, connection, selectedOnly); };
+        if (connection == ConnectionRequest::Reconnect)
+            tasks_.Cancel();
+        return;
+    }
+    if (!watcher_) watcher_ = std::make_unique<WyMaxSceneChanges>(true);
     struct Outcome
     {
         Json snapshot;
@@ -1212,7 +1304,7 @@ void Panel::Operate(std::wstring label, std::function<void(const WyBridgeTask&)>
     try
     {
         tasks_.Start(window_, GetCOREInterface()->GetMAXHWnd(), label,
-            [this, outcome, operation = std::move(operation), connection](const WyBridgeTask& task)
+            [this, outcome, operation = std::move(operation), connection, selectedOnly](const WyBridgeTask& task)
             {
                 if (operation)
                 {
@@ -1230,7 +1322,8 @@ void Panel::Operate(std::wstring label, std::function<void(const WyBridgeTask&)>
                         UpdateConnectionHeader();
                         SetStatus(connected ? L"正在读取资源大纲…" : L"UE 未连接。");
                     };
-                outcome->snapshot = client_.Refresh(task, connection == ConnectionRequest::Reconnect, onConnection);
+                outcome->snapshot = selectedOnly ? client_.AfterOperation(task) :
+                    client_.Refresh(task, connection == ConnectionRequest::Reconnect, onConnection);
             },
             [this, outcome, label, modifying, connection, onSuccess = std::move(onSuccess)](const std::string& workerError)
             {
@@ -1314,7 +1407,8 @@ void Panel::Sync(const std::vector<std::string>& ids, bool toUE)
             return;
     }
     Operate(toUE ? L"Max → UE" : L"UE → Max",
-            [this, eligible = std::move(eligible), toUE](const WyBridgeTask& task) { client_.Sync(eligible, toUE, task); });
+            [this, eligible = std::move(eligible), toUE](const WyBridgeTask& task) { client_.Sync(eligible, toUE, task); },
+            {}, ConnectionRequest::None, true);
 }
 void Panel::CreateMissing()
 {
@@ -2203,6 +2297,10 @@ LRESULT CALLBACK Panel::WindowProc(HWND window, UINT message, WPARAM wParam, LPA
         {
         case WM_CREATE:
             panel->CreateControls();
+            SetTimer(window, PollTimer, 600, nullptr);
+            return 0;
+        case WM_TIMER:
+            if (wParam == PollTimer) panel->Poll();
             return 0;
         case WM_MEASUREITEM:
             if (auto* item = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam); item && item->CtlType == ODT_COMBOBOX && item->CtlID == Filter)
@@ -2241,6 +2339,7 @@ LRESULT CALLBACK Panel::WindowProc(HWND window, UINT message, WPARAM wParam, LPA
                 panel->CloseColliderDialog();
                 panel->ReleaseTextFocus();
                 ShowWindow(window, SW_HIDE);
+                panel->queuedAction_ = {};
                 if (panel->backgroundConnection_)
                 {
                     panel->refreshAfterCancel_ = true;
@@ -2249,6 +2348,8 @@ LRESULT CALLBACK Panel::WindowProc(HWND window, UINT message, WPARAM wParam, LPA
             }
             return 0;
         case WM_DESTROY:
+            KillTimer(window, PollTimer);
+            panel->watcher_.reset();
             panel->tasks_.Stop();
             panel->CloseColliderDialog();
             panel->ReleaseTextFocus();

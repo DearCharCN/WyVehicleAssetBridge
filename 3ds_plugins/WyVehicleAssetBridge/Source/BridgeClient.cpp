@@ -5,6 +5,7 @@
 #include "BridgeCompare.h"
 #include "MaxScene.h"
 #include <algorithm>
+#include <filesystem>
 #include <map>
 #include <limits>
 #include <set>
@@ -15,6 +16,49 @@ namespace
 using Json = nlohmann::json;
 constexpr uint32_t MaxFrame = 256u * 1024u * 1024u;
 using Index = std::map<std::string, const Json*>;
+constexpr char Collider[] = "BodyCollider";
+constexpr char HullPrefix[] = "BodyCollider/";
+bool IsHull(const std::string& id) { return id.starts_with(HullPrefix); }
+
+struct HullNameLess
+{
+    bool operator()(const std::string& a, const std::string& b) const
+    {
+        const std::filesystem::path left(std::u8string(a.begin(), a.end())), right(std::u8string(b.begin(), b.end()));
+        return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    }
+};
+bool HasNamedHulls(const Json& parent, bool remote)
+{
+    if (parent.value("hullIdentityUncertain", false) || parent.value("unmatched", false) || parent.contains("error") ||
+        !parent.contains("data") || !parent.at("data").contains("shapes") || (remote && !parent.contains("hullRevisions")))
+        return false;
+    std::set<std::string, HullNameLess> names{"None"};
+    for (const auto& shape : parent.at("data").at("shapes"))
+    {
+        const auto& name = shape.at("name").get_ref<const std::string&>();
+        if (name.empty() || !names.insert(name).second || (remote && !parent.at("hullRevisions").contains(name)))
+            return false;
+    }
+    return true;
+}
+Json HullItem(const Json& parent, const Json& shape)
+{
+    const auto& name = shape.at("name").get_ref<const std::string&>();
+    Json item = {{"id", HullPrefix + name}, {"name", name}, {"kind", "physicsHull"}, {"lod", 0}, {"data", shape}};
+    if (parent.contains("asset")) item["asset"] = parent.at("asset");
+    if (parent.contains("hullRevisions")) item["revision"] = parent.at("hullRevisions").at(name);
+    return item;
+}
+void ExpandHullItems(Json& items, bool remote)
+{
+    Json children = Json::array();
+    for (const auto& item : items)
+        if (item.at("id") == Collider && HasNamedHulls(item, remote))
+            for (const auto& shape : item.at("data").at("shapes"))
+                children.push_back(HullItem(item, shape));
+    for (auto& child : children) items.push_back(std::move(child));
+}
 std::array<unsigned char, 32> LocalVersion(const Json& item)
 {
     auto bytes = Json::to_cbor(item);
@@ -61,6 +105,26 @@ bool HasFields(const Json& fields)
 {
     return !fields.value("type", "").empty() && !fields.value("name", "").empty() && !fields.value("variant", "").empty();
 }
+Json Header(const Json& item, bool previews = false)
+{
+    Json out = Json::object();
+    for (auto it = item.begin(); it != item.end(); ++it)
+        if (it.key() != "data")
+            out[it.key()] = it.value();
+    if (item.contains("data"))
+    {
+        out["data"] = Json::object();
+        if (previews)
+            for (auto field : {"bones", "shapes"})
+                if (item.at("data").contains(field))
+                {
+                    out["data"][field] = Json::array();
+                    for (const auto& member : item.at("data").at(field))
+                        out["data"][field].push_back({{"name", member.at("name")}, {"parent", member.value("parent", "")}});
+                }
+    }
+    return out;
+}
 void CheckFields(const Json& fields)
 {
     if (!HasFields(fields))
@@ -89,7 +153,7 @@ std::string Asset(const Json& fields, const std::string& kind, const std::string
         const auto suffix = variant == "Base" ? name : name + "_" + variant;
         return base + "Skeleton/SKEL_" + suffix + ".uasset";
     }
-    if (kind == "physics")
+    if (kind == "physics" || kind == "physicsHull")
         return base + "PhysicsAsset/PHYS_" + name + "_Body.uasset";
     if (kind == "skeletalPart")
         return base + "SkeletalMesh/SK_" + name + ".uasset";
@@ -107,6 +171,17 @@ std::string Compare(const Json* local, const Json* remote, bool online, const st
     if (!local)
         return "maxMissing";
     return WySameScope(*local, *remote, vehicleName) ? "equal" : "different";
+}
+void CheckMaterialSupport(const Json* local, const Json& hello, bool toUE)
+{
+    if (!local || !local->contains("data") || !local->at("data").contains("materialSlots"))
+        return;
+    const auto& slots = local->at("data").at("materialSlots");
+    if (!slots.empty() && !hello.value("meshMaterialSlots", false))
+        throw std::runtime_error("当前 UE 插件不支持材质槽同步，请更新 UE 插件后重新连接。");
+    if (toUE && !hello.value("vehicleMaterialNames", false) &&
+        std::any_of(slots.begin(), slots.end(), [](const Json& slot) { return slot.at("name").get_ref<const std::string&>().starts_with("MI_"); }))
+        throw std::runtime_error("当前 UE 插件不支持按车名创建材质实例，请更新 UE 插件后重新连接。");
 }
 struct OutlineScope
 {
@@ -228,8 +303,49 @@ void AddMeshGroups(Json& rows, const std::string& group, const std::string& titl
         }
     }
 }
+void AddHullRows(Json& rows, const OutlineScope& parent, const ScopeList& children)
+{
+    std::map<std::string, const OutlineScope*> named;
+    for (const auto* child : children) named.emplace(child->id, child);
+    auto append = [&](const OutlineScope& scope, const std::string& parentId, const Json* key)
+    {
+        auto row = ActionRow(scope.id, parentId, scope.id.substr(sizeof(HullPrefix) - 1), "physicsHull", "physics", {&scope});
+        if (key) row["maxNode"] = *key;
+        rows.push_back(std::move(row));
+    };
+    if (parent.localNodes)
+    {
+        std::map<unsigned long, std::string> parents{{parent.localNodes->front().at("handle").get<unsigned long>(), parent.id}};
+        for (size_t i = 1; i < parent.localNodes->size(); ++i)
+        {
+            const Json& node = parent.localNodes->at(i);
+            const auto& name = node.at("name").get_ref<const std::string&>();
+            const auto handle = node.at("handle").get<unsigned long>();
+            const auto parentId = parents.at(node.at("parent").get<unsigned long>());
+            auto it = named.find(HullPrefix + name);
+            if (it != named.end())
+            {
+                append(*it->second, parentId, &node);
+                parents.emplace(handle, it->first);
+                named.erase(it);
+            }
+            else
+            {
+                auto id = "hull:node:" + std::to_string(handle);
+                auto row = Row(id, parentId, name, "hull", "physics");
+                row["owner"] = parent.id;
+                row["asset"] = parent.asset;
+                row["maxNode"] = node;
+                rows.push_back(std::move(row));
+                parents.emplace(handle, std::move(id));
+            }
+        }
+    }
+    for (const auto& [id, child] : named) append(*child, parent.id, nullptr);
+}
 Json Outline(const Json& vehicle, const Json& localItems, const Json& remoteItems, const Json& localNodes,
-             bool online, const WyBridgeTask& task)
+             bool online, bool hullItemSync, const WyBridgeTask& task, const std::map<std::string, std::string>* known = nullptr,
+             std::map<std::string, std::string>* measured = nullptr)
 {
     auto local = ById(localItems), remote = ById(remoteItems);
     // A Max-only LOD still belongs to the UE asset used by the other LODs, including older unprefixed assets.
@@ -240,6 +356,18 @@ Json Outline(const Json& vehicle, const Json& localItems, const Json& remoteItem
     Index all = remote;
     for (auto& [id, item] : local)
         all[id] = item;
+    std::set<std::string> ambiguousHulls;
+    std::map<std::string, std::string, HullNameLess> spellings;
+    for (const auto& [id, item] : all)
+        if (IsHull(id))
+        {
+            auto [it, inserted] = spellings.emplace(id, id);
+            if (!inserted && it->second != id)
+            {
+                ambiguousHulls.insert(id);
+                ambiguousHulls.insert(it->second);
+            }
+        }
     task.report(L"正在比对节点并生成资源大纲…");
     std::vector<OutlineScope> scopes;
     scopes.reserve(all.size());
@@ -255,9 +383,21 @@ Json Outline(const Json& vehicle, const Json& localItems, const Json& remoteItem
         const auto* assetItem = kind == "staticMesh" && !remoteItem ? Lookup(remoteStaticParts, part) : remoteItem;
         auto asset = Asset(vehicle, kind, part, assetItem);
         const auto keys = localNodes.find(id);
-        const auto error = item->contains("error") ? item->at("error").get<std::string>() :
+        auto error = item->contains("error") ? item->at("error").get<std::string>() :
                            remoteItem ? remoteItem->value("reason", remoteItem->value("error", "")) : "";
-        scopes.push_back({id, std::move(kind), std::move(part), Compare(localItem, remoteItem, online, vehicleName),
+        std::string status;
+        if (known && online && localItem && Lookup(remote, id))
+            status = known->contains(id) ? known->at(id) : "unmatched";
+        else
+            status = Compare(localItem, remoteItem, online, vehicleName);
+        if (ambiguousHulls.contains(id))
+        {
+            status = "unmatched";
+            error = "两端凸包名仅大小写不同，请统一名称后重新比对。";
+        }
+        if (measured)
+            (*measured)[id] = status;
+        scopes.push_back({id, std::move(kind), std::move(part), std::move(status),
                           std::move(asset), error, item->value("lod", 0),
                           keys != localNodes.end() && !keys->empty() ? &*keys : nullptr, Lookup(remote, id)});
     }
@@ -276,7 +416,12 @@ Json Outline(const Json& vehicle, const Json& localItems, const Json& remoteItem
     for (const auto* collision : collisions)
     {
         rows.push_back(ActionRow(collision->id, "group:physics", collision->id, "physics", "physics", {collision}));
-        AddPreviews(rows, *collision, "group:physics");
+        const auto* left = Lookup(local, collision->id);
+        const auto* right = Lookup(remote, collision->id);
+        if (hullItemSync && (!left || HasNamedHulls(*left, false)) && (!right || HasNamedHulls(*right, true)))
+            AddHullRows(rows, *collision, kinds["physicsHull"]);
+        else
+            AddPreviews(rows, *collision, "group:physics");
     }
     if (!all.empty())
         task.progress(all.size(), all.size());
@@ -315,6 +460,7 @@ void WyBridgeClient::Disconnect()
         closesocket(socket_);
     socket_ = INVALID_SOCKET;
     compared_ = false;
+    retryQuietRefresh_ = false;
 }
 void WyBridgeClient::Interrupt()
 {
@@ -423,7 +569,7 @@ nlohmann::json WyBridgeClient::Request(const Json& request, const WyBridgeTask& 
         throw std::runtime_error(result.value("error", "UE 操作失败。"));
     return result;
 }
-Json WyBridgeClient::Refresh(const WyBridgeTask& task, bool reconnect, const ConnectionChanged& onConnection)
+Json WyBridgeClient::Refresh(const WyBridgeTask& task, bool reconnect, const ConnectionChanged& onConnection, bool quiet)
 {
     task.checkpoint();
     task.report(L"正在连接 UE…");
@@ -440,6 +586,15 @@ Json WyBridgeClient::Refresh(const WyBridgeTask& task, bool reconnect, const Con
     Json scene = {{"items", Json::array()}, {"outlineNodes", Json::object()}}, remote = Json::array();
     localVersions_.clear();
     remoteVersions_.clear();
+    remoteData_.clear();
+    localHeaders_ = remoteHeaders_ = localNodes_ = Json::object();
+    baseView_ = nullptr;
+    statuses_.clear();
+    cursor_.clear();
+    afterDirty_.clear();
+    verifyRemote_.clear();
+    pendingRescan_ = false;
+    retryQuietRefresh_ = false;
     try
     {
         // Refresh the type list on an existing connection. If the editor has
@@ -484,8 +639,25 @@ Json WyBridgeClient::Refresh(const WyBridgeTask& task, bool reconnect, const Con
         {
             CheckFields(vehicle_);
             task.report(L"正在读取 UE 资源…");
-            auto reply = Request({{"op", "read"}, {"vehicle", vehicle_}}, task);
+            Json request = {{"op", "read"}, {"vehicle", vehicle_}};
+            if (quiet)
+                request["quiet"] = true;
+            const bool incremental = hello_.value("itemSync", false);
+            if (incremental)
+                request["incremental"] = true;
+            auto reply = Request(request, task);
+            if (incremental)
+            {
+                cursor_ = reply.at("cursor").get<std::string>();
+                if (cursor_.empty())
+                    throw std::runtime_error("UE 未返回有效的增量比对版本。");
+            }
             remote = std::move(reply.at("items"));
+            if (incremental && hello_.value("hullItemSync", false))
+            {
+                ExpandHullItems(scene.at("items"), false);
+                ExpandHullItems(remote, true);
+            }
             view["empty"] = reply.value("empty", false);
             view["blueprintPaths"] = reply.value("blueprintPaths", Json::array());
             task.report(L"正在计算 Max 节点指纹…");
@@ -495,13 +667,34 @@ Json WyBridgeClient::Refresh(const WyBridgeTask& task, bool reconnect, const Con
                 task.checkpoint();
                 task.progress(localVersions_.size(), localItems.size());
                 localVersions_.emplace(item.at("id").get<std::string>(), LocalVersion(item));
+                if (incremental)
+                    localHeaders_[item.at("id").get<std::string>()] = Header(item, item.at("id") == Collider);
             }
             if (!localItems.empty())
                 task.progress(localItems.size(), localItems.size());
             for (const auto& item : remote)
-                remoteVersions_.emplace(item.at("id").get<std::string>(), item.at("revision").get<std::string>());
+            {
+                const auto id = item.at("id").get<std::string>();
+                remoteVersions_.emplace(id, item.at("revision").get<std::string>());
+                if (incremental)
+                {
+                    remoteHeaders_[id] = Header(item, true);
+                    remoteData_[id] = Json::to_cbor(item);
+                }
+            }
             compared_ = true;
         }
+    }
+    catch (const WyMaxSceneChanged& e)
+    {
+        compared_ = false;
+        task.checkpoint();
+        if (quiet && socket_ != INVALID_SOCKET)
+        {
+            retryQuietRefresh_ = true;
+            return nullptr;
+        }
+        view["error"] = e.what();
     }
     catch (const std::exception& e)
     {
@@ -510,7 +703,15 @@ Json WyBridgeClient::Refresh(const WyBridgeTask& task, bool reconnect, const Con
         view["error"] = e.what();
     }
     // A failed remote read still leaves the local outline and node selection usable.
-    view["rows"] = Outline(view.at("vehicle"), scene.at("items"), remote, scene.at("outlineNodes"), compared_, task);
+    const bool cache = CanPoll();
+    if (cache)
+    {
+        localNodes_ = scene.at("outlineNodes");
+        baseView_ = view;
+    }
+    view["rows"] = Outline(view.at("vehicle"), scene.at("items"), remote, scene.at("outlineNodes"), compared_,
+                           cache && hello_.value("hullItemSync", false), task,
+                           nullptr, cache ? &statuses_ : nullptr);
     if (socket_ == INVALID_SOCKET)
         view["connected"] = false;
     return view;
@@ -532,15 +733,451 @@ void WyBridgeClient::SetVehicle(const Json& fields, const WyBridgeTask& task)
     });
     compared_ = false;
 }
+bool WyBridgeClient::CanPoll() const
+{
+    return retryQuietRefresh_ || (compared_ && !cursor_.empty());
+}
+
+Json WyBridgeClient::CachedView(const WyBridgeTask& task) const
+{
+    Json view = baseView_;
+    view["rows"] = Outline(vehicle_, localHeaders_, remoteHeaders_, localNodes_, true, hello_.value("hullItemSync", false),
+                           task, &statuses_);
+    return view;
+}
+
+namespace
+{
+// The roster is enough to update the group row after a single-child edit.
+// Geometry and version guards for addressable hulls live on their own records.
+void PatchHullRoster(Json& headers, const std::string& id, bool remote)
+{
+    if (!headers.contains(Collider))
+    {
+        if (!headers.contains(id)) return;
+        Json group = {{"id", Collider}, {"name", Collider}, {"lod", 0}, {"kind", "physics"},
+                      {"data", {{"shapes", Json::array()}}}};
+        if (remote)
+        {
+            group["hullRevisions"] = Json::object();
+            if (headers.at(id).contains("asset")) group["asset"] = headers.at(id).at("asset");
+        }
+        headers[Collider] = std::move(group);
+    }
+    auto& group = headers.at(Collider);
+    if (!HasNamedHulls(group, remote)) return;
+    const std::string name = id.substr(sizeof(HullPrefix) - 1);
+    auto& members = group.at("data").at("shapes");
+    auto member = std::find_if(members.begin(), members.end(), [&](const Json& s) { return s.at("name") == name; });
+    if (headers.contains(id))
+    {
+        if (member == members.end()) members.push_back({{"name", name}});
+        if (remote) group.at("hullRevisions")[name] = headers.at(id).at("revision");
+    }
+    else
+    {
+        if (member != members.end()) members.erase(member);
+        if (remote) group.at("hullRevisions").erase(name);
+    }
+}
+}
+
+void WyBridgeClient::MergeRemote(const Json& reply, std::set<std::string>& dirty)
+{
+    const bool split = hello_.value("hullItemSync", false);
+    auto erase = [&](const std::string& id)
+    {
+        if (remoteHeaders_.contains(id))
+        {
+            remoteVersions_.erase(id);
+            remoteData_.erase(id);
+            remoteHeaders_.erase(id);
+            statuses_.erase(id);
+            dirty.insert(id);
+        }
+    };
+    auto upsert = [&](const Json& item)
+    {
+        const auto& id = item.at("id").get_ref<const std::string&>();
+        const auto& revision = item.at("revision").get_ref<const std::string&>();
+        const auto previous = remoteVersions_.find(id);
+        // A partial write may advance the aggregate guard without delivering its geometry.
+        if (previous != remoteVersions_.end() && previous->second == revision &&
+            !(split && id == Collider && remoteHeaders_.at(id).value("revision", "") != revision))
+            return;
+        dirty.insert(id);
+        statuses_.erase(id);
+        remoteHeaders_[id] = Header(item, true);
+        remoteData_[id] = Json::to_cbor(item);
+        remoteVersions_[id] = revision;
+    };
+    auto reconcileChildren = [&](const Json* parent)
+    {
+        std::set<std::string> gone;
+        for (const auto& [id, version] : remoteVersions_)
+            if (IsHull(id)) gone.insert(id);
+        if (parent && HasNamedHulls(*parent, true))
+            for (const auto& shape : parent->at("data").at("shapes"))
+            {
+                auto child = HullItem(*parent, shape);
+                gone.erase(child.at("id").get_ref<const std::string&>());
+                upsert(child);
+            }
+        for (const auto& id : gone) erase(id);
+    };
+    for (const auto& removed : reply.at("removed"))
+    {
+        const auto& id = removed.get_ref<const std::string&>();
+        erase(id);
+        if (split && id == Collider) reconcileChildren(nullptr);
+        if (split && IsHull(id)) PatchHullRoster(remoteHeaders_, id, true);
+    }
+    for (const auto& item : reply.at("items"))
+    {
+        const auto& id = item.at("id").get_ref<const std::string&>();
+        upsert(item);
+        if (split && id == Collider) reconcileChildren(&item);
+        if (split && IsHull(id)) PatchHullRoster(remoteHeaders_, id, true);
+    }
+    if (split && reply.contains("bodyColliderRevision") && remoteHeaders_.contains(Collider))
+        remoteVersions_[Collider] = reply.at("bodyColliderRevision").get<std::string>();
+    if (reply.contains("empty"))
+        baseView_["empty"] = reply.at("empty");
+    else if (!remoteVersions_.empty())
+        baseView_["empty"] = false;
+    if (reply.contains("blueprintPaths"))
+        baseView_["blueprintPaths"] = reply.at("blueprintPaths");
+}
+
+void WyBridgeClient::Recompare(Json& scene, const std::set<std::string>& ids, const WyBridgeTask& task)
+{
+    std::set<std::string> affected(ids);
+    const bool split = hello_.value("hullItemSync", false);
+    if (split && ids.contains(Collider))
+    {
+        ExpandHullItems(scene.at("items"), false);
+        for (const auto& [id, version] : localVersions_)
+            if (IsHull(id)) affected.insert(id);
+        for (const auto& item : scene.at("items"))
+            if (IsHull(item.at("id").get_ref<const std::string&>())) affected.insert(item.at("id"));
+    }
+    const auto fetched = ById(scene.at("items"));
+    const auto& vehicleName = vehicle_.at("name").get_ref<const std::string&>();
+    for (const auto& id : affected)
+    {
+        task.checkpoint();
+        const Json* local = Lookup(fetched, id);
+        if (!local)
+        {
+            localHeaders_.erase(id);
+            localVersions_.erase(id);
+            statuses_.erase(id);
+            continue;
+        }
+        const auto fingerprint = LocalVersion(*local);
+        const auto previous = localVersions_.find(id);
+        if (previous != localVersions_.end() && previous->second == fingerprint && statuses_.contains(id) &&
+            !(split && id == Collider))
+            continue;
+        const auto remote = remoteData_.find(id);
+        Json payload;
+        if (remote != remoteData_.end())
+            payload = Json::from_cbor(remote->second);
+        statuses_[id] = Compare(local, payload.is_null() ? nullptr : &payload, true, vehicleName);
+        localVersions_[id] = fingerprint;
+        localHeaders_[id] = Header(*local, id == Collider);
+    }
+    localNodes_ = scene.at("outlineNodes");
+    if (!split || (!affected.contains(Collider) && std::none_of(affected.begin(), affected.end(), IsHull))) return;
+    if (!affected.contains(Collider))
+        for (const auto& id : affected)
+            if (IsHull(id)) PatchHullRoster(localHeaders_, id, false);
+    if (localHeaders_.contains(Collider) && remoteHeaders_.contains(Collider) &&
+        HasNamedHulls(localHeaders_.at(Collider), false) && HasNamedHulls(remoteHeaders_.at(Collider), true))
+    {
+        bool equal = localHeaders_.at(Collider).at("data").at("shapes").size() ==
+                     remoteHeaders_.at(Collider).at("data").at("shapes").size();
+        for (const auto& shape : localHeaders_.at(Collider).at("data").at("shapes"))
+        {
+            auto id = HullPrefix + shape.at("name").get<std::string>();
+            equal &= statuses_.contains(id) && statuses_.at(id) == "equal" && remoteHeaders_.contains(id);
+        }
+        statuses_[Collider] = equal ? "equal" : "different";
+    }
+}
+
+Json WyBridgeClient::Poll(const WyBridgeTask& task, const std::set<std::string>& dirtyIds, bool rescanAll)
+{
+    if (retryQuietRefresh_)
+        return Refresh(task, false, {}, true);
+    if (!CanPoll())
+        return nullptr;
+    auto reply = Request({{"op", "changes"}, {"vehicle", vehicle_}, {"cursor", cursor_}}, task);
+    if (reply.value("reset", false))
+        return Refresh(task, false, {}, true);
+    afterDirty_.insert(dirtyIds.begin(), dirtyIds.end());
+    pendingRescan_ |= rescanAll;
+    const bool wasPending = baseView_.value("pending", false);
+    // UE may still be checking another package. Apply the confirmed changes
+    // now; each direction verifies the actual selected versions when it writes.
+    baseView_["pending"] = reply.value("pending", false);
+    rescanAll = pendingRescan_;
+    const auto next = reply.at("cursor").get<std::string>();
+    if (next.empty())
+        throw std::runtime_error("UE 返回的增量版本无效，请重新比对。");
+    try
+    {
+        const auto empty = baseView_.at("empty");
+        const auto paths = baseView_.at("blueprintPaths");
+        MergeRemote(reply, afterDirty_);
+        if (!afterDirty_.empty() || rescanAll)
+        {
+            auto scene = WyReadSceneItems(task.onMain, true, rescanAll ? nullptr : &afterDirty_);
+            if (scene.at("vehicle") != vehicle_)
+                return Refresh(task, false, {}, true);
+            if (rescanAll)
+            {
+                for (auto it = localHeaders_.begin(); it != localHeaders_.end(); ++it)
+                    afterDirty_.insert(it.key());
+                for (const auto& item : scene.at("items"))
+                    afterDirty_.insert(item.at("id").get<std::string>());
+            }
+            Recompare(scene, afterDirty_, task);
+        }
+        const bool changed = wasPending != baseView_.at("pending").get<bool>() || !afterDirty_.empty() ||
+                             rescanAll || empty != baseView_.at("empty") ||
+                             paths != baseView_.at("blueprintPaths");
+        auto view = changed ? CachedView(task) : Json(nullptr);
+        cursor_ = next;
+        afterDirty_.clear();
+        pendingRescan_ = false;
+        return view;
+    }
+    catch (const WyMaxSceneChanged&)
+    {
+        // The last displayed versions still guard both directions. Keep the
+        // dirty IDs and cursor so the next quiet tick reads a coherent scene.
+        return nullptr;
+    }
+    catch (...)
+    {
+        compared_ = false;
+        throw;
+    }
+}
+
+Json WyBridgeClient::AfterOperation(const WyBridgeTask& task)
+{
+    if (!CanPoll())
+        return Refresh(task);
+    try
+    {
+        if (!verifyRemote_.empty())
+        {
+            auto checked = Request({{"op", "readItems"}, {"vehicle", vehicle_}, {"ids", verifyRemote_}}, task);
+            if (checked.value("pending", false) || checked.value("reset", false))
+                throw std::runtime_error("UE 资源正在更新，请重新比对。");
+            MergeRemote(checked, afterDirty_);
+            verifyRemote_.clear();
+        }
+        if (!afterDirty_.empty())
+        {
+            auto scene = WyReadSceneItems(task.onMain, true, &afterDirty_);
+            if (scene.at("vehicle") != vehicle_)
+                return Refresh(task);
+            Recompare(scene, afterDirty_, task);
+        }
+        auto view = CachedView(task);
+        afterDirty_.clear();
+        return view;
+    }
+    catch (const WyMaxSceneChanged&)
+    {
+        // Poll will finish the pending comparison once the artist stops editing.
+        throw;
+    }
+    catch (...)
+    {
+        compared_ = false;
+        throw;
+    }
+}
+
+bool WyBridgeClient::LocalMatches(const std::string& id, const Json* item) const
+{
+    const auto seen = localVersions_.find(id);
+    if (id == Collider && hello_.value("hullItemSync", false) && item && HasNamedHulls(*item, false) &&
+        localHeaders_.contains(Collider) && HasNamedHulls(localHeaders_.at(Collider), false))
+    {
+        // A pull can update one child without reading its siblings. Validate a later
+        // whole-group operation against the last *displayed* members and their order.
+        const auto& shapes = item->at("data").at("shapes");
+        if (shapes.size() != localHeaders_.at(Collider).at("data").at("shapes").size()) return false;
+        size_t index = 0;
+        if (localNodes_.contains(Collider))
+        {
+            const auto& nodes = localNodes_.at(Collider);
+            for (size_t i = 1; i < nodes.size(); ++i)
+            {
+                const auto& name = nodes[i].at("name").get_ref<const std::string&>();
+                if (!localHeaders_.contains(HullPrefix + name)) continue;
+                if (index >= shapes.size() || shapes[index++].at("name") != name) return false;
+            }
+        }
+        if (index != shapes.size()) return false;
+        for (const auto& shape : shapes)
+        {
+            const auto child = HullItem(*item, shape);
+            const auto cached = localVersions_.find(child.at("id").get_ref<const std::string&>());
+            if (cached == localVersions_.end() || cached->second != LocalVersion(child)) return false;
+        }
+        return true;
+    }
+    return item ? seen != localVersions_.end() && LocalVersion(*item) == seen->second : !localHeaders_.contains(id);
+}
+
+void WyBridgeClient::SyncSelected(const std::vector<std::string>& ids, bool toUE, const WyBridgeTask& task)
+{
+    std::set<std::string> selected(ids.begin(), ids.end());
+    if (selected.contains(Collider)) std::erase_if(selected, IsHull);
+    auto checked = selected;
+    if (selected.empty())
+        return;
+    bool needsBones = false, needsRoot = false;
+    for (const auto& id : selected)
+    {
+        const auto& source = toUE ? localHeaders_ : remoteHeaders_;
+        if (source.contains(id))
+        {
+            const auto& kind = source.at(id).at("kind");
+            needsBones |= kind == "skeletalPart";
+            needsRoot |= kind == "skeletalPart" || kind == "physics" || kind == "physicsHull";
+        }
+    }
+    if (needsRoot)
+        checked.insert("Root");
+    const bool hasHull = std::any_of(selected.begin(), selected.end(), IsHull);
+    if (hasHull && !hello_.value("hullItemSync", false))
+        throw std::runtime_error("当前 UE 插件仅支持整组碰撞同步。请更新 UE 插件。");
+    if (pendingRescan_ || (hasHull && afterDirty_.contains(Collider)) ||
+        (selected.contains(Collider) && std::any_of(afterDirty_.begin(), afterDirty_.end(), IsHull)) ||
+        std::any_of(checked.begin(), checked.end(),
+                                      [this](const auto& id) { return afterDirty_.contains(id); }))
+        throw std::runtime_error("所选节点正在复核，请检查更新后的大纲再同步。");
+    afterDirty_.insert(checked.begin(), checked.end());
+    Json fetched = Json::array();
+    if (!toUE)
+    {
+        task.report(L"正在读取所选 UE 节点…");
+        auto reply = Request({{"op", "readItems"}, {"vehicle", vehicle_}, {"ids", checked}, {"userSync", true}}, task);
+        if (reply.value("pending", false) || reply.value("reset", false))
+            throw std::runtime_error("UE 资源正在更新，请重新比对。");
+        fetched = std::move(reply.at("items"));
+        const auto live = ById(fetched);
+        for (const auto& id : checked)
+        {
+            const auto* item = Lookup(live, id);
+            const auto seen = remoteVersions_.find(id);
+            if (bool(item) != (seen != remoteVersions_.end()) || (item && item->at("revision") != seen->second))
+            {
+                verifyRemote_.insert(checked.begin(), checked.end());
+                throw std::runtime_error("UE 节点在比对后已改变，请检查更新后的大纲：" + id);
+            }
+        }
+    }
+    task.report(L"正在复核所选 Max 节点…");
+    auto now = WyReadSceneItems(task.onMain, false, &checked);
+    if (now.at("vehicle") != vehicle_)
+        throw std::runtime_error("当前车辆信息已改变，请重新比对。");
+    const auto local = ById(now.at("items")), remote = ById(fetched);
+    const auto headers = ById(remoteHeaders_);
+    Json changes = Json::array(), expected = Json::object();
+    for (const auto& id : checked)
+    {
+        task.checkpoint();
+        const auto* item = Lookup(local, id);
+        if (!LocalMatches(id, item))
+            throw std::runtime_error("Max 节点在比对后已改变，请检查更新后的大纲：" + id);
+        expected[id] = remoteVersions_.contains(id) ? remoteVersions_.at(id) : "";
+        if (!selected.contains(id))
+            continue;
+        // A legacy SK with no part mapping or a conflicting package name can
+        // block several rows without providing an item with this exact ID.
+        if (!Lookup(headers, id) && ScopeForComparison(headers, id, item))
+            continue;
+        // The exact geometry comparison is reusable only for the versions the
+        // artist saw. The receiving side validates its version again at commit.
+        const auto it = statuses_.find(id);
+        const auto status = it != statuses_.end() ? it->second : (item ? "ueMissing" : "maxMissing");
+        if (status != "different" && status != (toUE ? "ueMissing" : "maxMissing"))
+            continue;
+        const auto* source = toUE ? item : Lookup(remote, id);
+        if (!source || source->contains("error") || source->value("unmatched", false))
+            throw std::runtime_error("无法同步未匹配的节点：" + id);
+        CheckMaterialSupport(item, hello_, toUE);
+        changes.push_back(*source);
+    }
+    if (changes.empty())
+        return;
+    if (toUE)
+    {
+        if (hasHull) expected[Collider] = remoteVersions_.contains(Collider) ? remoteVersions_.at(Collider) : "";
+        Json request = {{"op", "write"}, {"incremental", true}, {"userSync", true}, {"vehicle", vehicle_},
+                        {"items", std::move(changes)}, {"expected", std::move(expected)}};
+        const auto* root = Lookup(local, "Root");
+        if (needsRoot && !selected.contains("Root") && !remoteVersions_.contains("Root") && root)
+            request["skeleton"] = *root;
+        task.report(L"正在写入所选 UE 资源…");
+        verifyRemote_.insert(checked.begin(), checked.end());
+        auto reply = Request(request, task, true);
+        if (reply.value("pending", false) || reply.value("reset", false))
+            throw std::runtime_error("UE 尚未确认写入结果，请重新比对。");
+        // Every written item must be read back from the live UE representation.
+        const auto applied = ById(reply.at("items"));
+        for (const auto& item : request.at("items"))
+            if (!applied.contains(item.at("id").get_ref<const std::string&>()))
+                throw std::runtime_error("UE 未返回所写节点的验证结果，请重新比对。");
+        MergeRemote(reply, afterDirty_);
+        verifyRemote_.clear();
+    }
+    else
+    {
+        if (needsBones && !Lookup(local, "Root") && !selected.contains("Root"))
+        {
+            const auto* root = Lookup(remote, "Root");
+            if (!root || root->contains("error"))
+                throw std::runtime_error("找不到已比对的参考骨架。");
+            changes.push_back(*root);
+        }
+        for (const auto& item : changes)
+            if (item.at("kind") == "skeleton")
+                for (const auto& cached : localHeaders_)
+                    if (cached.at("kind") == "skeletalPart" || cached.at("kind") == "physics")
+                        afterDirty_.insert(cached.at("id").get<std::string>());
+        task.checkpoint();
+        task.report(L"正在写入所选 Max 节点…");
+        WyWriteScene(changes, task.writeOnMain);
+    }
+}
 void WyBridgeClient::Sync(const std::vector<std::string>& ids, bool toUE, const WyBridgeTask& task, bool firstCreate)
 {
     task.checkpoint();
     if (!compared_)
         throw std::runtime_error("请先重新比对。");
+    if (ids.empty())
+        return;
+    if (CanPoll() && !firstCreate)
+    {
+        SyncSelected(ids, toUE, task);
+        return;
+    }
     // Sample Max after waiting for UE. All writes are guarded by the panel's
     // scene generation, and local/remote versions must still match the preview.
     task.report(L"正在读取 UE 资源…");
-    auto reply = Request({{"op", "read"}, {"vehicle", vehicle_}}, task);
+    Json read = {{"op", "read"}, {"vehicle", vehicle_}};
+    if (!toUE && !firstCreate)
+        read["userSync"] = true;
+    auto reply = Request(read, task);
     if (firstCreate && !reply.contains("blueprintPaths"))
         throw std::runtime_error("当前 UE 插件不支持创建车辆蓝图，请更新 UE 插件。");
     if (firstCreate && !reply.value("empty", false))
@@ -573,15 +1210,7 @@ void WyBridgeClient::Sync(const std::vector<std::string>& ids, bool toUE, const 
         const auto status = Compare(l, ScopeForComparison(ue, id, l), true, vehicleName);
         if (status != "different" && status != (toUE ? "ueMissing" : "maxMissing"))
             continue;
-        if (l && l->contains("data") && l->at("data").contains("materialSlots"))
-        {
-            const auto& slots = l->at("data").at("materialSlots");
-            if (!slots.empty() && !hello_.value("meshMaterialSlots", false))
-                throw std::runtime_error("当前 UE 插件不支持材质槽同步，请更新 UE 插件后重新连接。");
-            if (toUE && !hello_.value("vehicleMaterialNames", false) &&
-                std::any_of(slots.begin(), slots.end(), [](const Json& slot) { return slot.at("name").get_ref<const std::string&>().starts_with("MI_"); }))
-                throw std::runtime_error("当前 UE 插件不支持按车名创建材质实例，请更新 UE 插件后重新连接。");
-        }
+        CheckMaterialSupport(l, hello_, toUE);
         items.push_back(toUE ? *l : *r);
         expected[id] = r ? r->at("revision") : Json("");
     }
@@ -594,6 +1223,8 @@ void WyBridgeClient::Sync(const std::vector<std::string>& ids, bool toUE, const 
         Json request = {{"op", "write"}, {"vehicle", vehicle_}, {"items", std::move(items)}, {"expected", std::move(expected)}};
         if (firstCreate)
             request["createVehicleBlueprints"] = true;
+        else
+            request["userSync"] = true;
         if (const auto* root = Lookup(local, "Root"))
             request["skeleton"] = *root;
         task.report(L"正在写入 UE 资源…");
@@ -650,5 +1281,8 @@ void WyBridgeClient::BuildCollider(const WyColliderBuildSettings& settings, cons
     task.checkpoint();
     task.report(L"正在将凸包写入 Max 场景…");
     WyWriteScene(result, task.writeOnMain, &settings);
-    compared_ = false;
+    if (CanPoll())
+        afterDirty_.insert("BodyCollider");
+    else
+        compared_ = false;
 }

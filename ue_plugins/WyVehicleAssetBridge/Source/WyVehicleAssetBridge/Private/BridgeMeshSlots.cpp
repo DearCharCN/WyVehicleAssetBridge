@@ -14,10 +14,15 @@ const FName WyLocalFaceMaterialID(TEXT("WyVehicleLocalMaterialID"));
 const FName WyUnassignedMaterialSlot(TEXT("WyVehicle_Unassigned"));
 static const TCHAR* ScopeKey = TEXT("WyVehicleMaterialSlotsV1");
 
+const FString& WySlotScopesText(UObject* Mesh)
+{
+    return Mesh->GetOutermost()->GetMetaData().GetValue(Mesh, ScopeKey);
+}
+
 FWyMeshSlotScopes WyLoadSlotScopes(UObject* Mesh)
 {
     FWyMeshSlotScopes Result;
-    const FString& Text = Mesh->GetOutermost()->GetMetaData().GetValue(Mesh, ScopeKey);
+    const FString& Text = WySlotScopesText(Mesh);
     TSharedPtr<FJsonObject> Root;
     if (Text.IsEmpty() || !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Root) || !Root)
         return Result;
@@ -68,110 +73,158 @@ static FIntVector4 TriangleKey(int32 Material, int32 A, int32 B, int32 C)
     return {Material, A, B, C};
 }
 
+bool FWyMeshSlotReader::Step(UObject* Object, int32 Lod, const FMeshDescription& Description)
+{
+    auto* Static = Cast<UStaticMesh>(Object);
+    auto* Skin = Cast<USkeletalMesh>(Object);
+    const auto* Info = Skin ? Skin->GetLODInfo(Lod) : nullptr;
+    const auto* Model = Skin ? Skin->GetImportedModel() : nullptr;
+    const auto* Imported = Info && Model && Model->LODModels.IsValidIndex(Lod) ? &Model->LODModels[Lod] : nullptr;
+    auto Actual = [&](int32 I) {
+        return Info->LODMaterialMap.IsValidIndex(I) && View.Slots.IsValidIndex(Info->LODMaterialMap[I])
+                   ? Info->LODMaterialMap[I]
+                   : int32(Imported->Sections[I].MaterialIndex);
+    };
+    auto AddSlot = [&](const auto& S) {
+        const FName ImportedName =
+            S.ImportedMaterialSlotName.IsNone() ? S.MaterialSlotName : S.ImportedMaterialSlotName;
+        FString Path = S.MaterialInterface ? S.MaterialInterface->GetOutermost()->GetName() : FString();
+        const FString OldName = FString::Printf(TEXT("Material_%d"), View.Slots.Num());
+        const bool Placeholder = !S.MaterialInterface &&
+                                 S.MaterialSlotName.ToString().Equals(OldName, ESearchCase::CaseSensitive) &&
+                                 S.ImportedMaterialSlotName.ToString().Equals(OldName, ESearchCase::CaseSensitive);
+        const int32 Number = View.Slots.Add({S.MaterialSlotName, ImportedName, MoveTemp(Path), Placeholder});
+        ImportedSlots.FindOrAdd(ImportedName, Number);
+        DisplaySlots.FindOrAdd(S.MaterialSlotName, Number);
+    };
+    auto Next = [&](EPass P) {
+        Pass = P;
+        Index = 0;
+    };
+    for (int32 Work = 0; Work < 256; ++Work)
+    {
+        switch (Pass)
+        {
+        case EPass::Slots:
+            if (Static && Static->GetStaticMaterials().IsValidIndex(Index))
+                AddSlot(Static->GetStaticMaterials()[Index++]);
+            else if (Skin && Skin->GetMaterials().IsValidIndex(Index))
+                AddSlot(Skin->GetMaterials()[Index++]);
+            else
+                Next(EPass::Sections);
+            break;
+        case EPass::Sections:
+            if (Imported && Imported->Sections.IsValidIndex(Index))
+            {
+                const int32 Source = Imported->Sections[Index].MaterialIndex, Target = Actual(Index++);
+                if (const int32* Existing = Remap.Find(Source); Existing && *Existing != Target)
+                    SplitMaterials.Add(Source);
+                Remap.Add(Source, Target);
+            }
+            else
+                Next(EPass::ChunkFaces);
+            break;
+        case EPass::ChunkFaces: {
+            if (!Imported || SplitMaterials.IsEmpty() || !Imported->Sections.IsValidIndex(Index))
+            {
+                Next(EPass::Groups);
+                break;
+            }
+            const auto& Section = Imported->Sections[Index];
+            if (!SplitMaterials.Contains(Section.MaterialIndex) || ChunkFace >= Section.NumTriangles)
+            {
+                ++Index;
+                ChunkFace = 0;
+                break;
+            }
+            const int32 First = Section.BaseIndex + 3 * ChunkFace++;
+            if (!Imported->IndexBuffer.IsValidIndex(First + 2))
+                break;
+            FIntVector V = FIntVector::ZeroValue;
+            bool Valid = true;
+            for (int32 K = 0; K < 3; ++K)
+            {
+                const int32 RV = Imported->IndexBuffer[First + K];
+                if (!Imported->MeshToImportVertexMap.IsValidIndex(RV))
+                {
+                    Valid = false;
+                    break;
+                }
+                V[K] = Imported->MeshToImportVertexMap[RV];
+            }
+            if (Valid)
+            {
+                const int32 Target = Actual(Index);
+                int32& T = Chunks.FindOrAdd(TriangleKey(Section.MaterialIndex, V.X, V.Y, V.Z), Target);
+                if (T != Target)
+                    T = INDEX_NONE;
+            }
+            break;
+        }
+        case EPass::Groups: {
+            if (Index >= Description.PolygonGroups().GetArraySize())
+            {
+                Next(EPass::SourceFaces);
+                break;
+            }
+            const FPolygonGroupID Group(Index++);
+            if (!Description.IsPolygonGroupValid(Group) ||
+                (!Static && Description.GetNumPolygonGroupTriangles(Group) == 0))
+                break;
+            const FName Name = FStaticMeshConstAttributes(Description).GetPolygonGroupMaterialSlotNames()[Group];
+            const int32* Slot = ImportedSlots.Find(Name);
+            if (!Slot)
+                Slot = DisplaySlots.Find(Name);
+            int32 Material = Slot ? *Slot : (View.Slots.IsValidIndex(Group.GetValue()) ? Group.GetValue() : INDEX_NONE);
+            // Above LOD0 the skeletal builder uses the polygon group index before editor overrides.
+            if (Skin && Lod > 0)
+                Material = Group.GetValue();
+            if (Static)
+                Material = Static->GetSectionInfoMap().Get(Lod, GroupOrdinal).MaterialIndex;
+            else if (SplitMaterials.Contains(Material))
+                SplitGroups.Add(Group, Material);
+            else if (const int32* Target = Remap.Find(Material))
+                Material = *Target;
+            View.Groups.Add(Group, Material);
+            ++GroupOrdinal;
+            break;
+        }
+        case EPass::SourceFaces: {
+            if (SplitGroups.IsEmpty() || Index >= Description.Triangles().GetArraySize())
+            {
+                Next(EPass::Done);
+                break;
+            }
+            const FTriangleID Face(Index++);
+            if (!Description.IsTriangleValid(Face))
+                break;
+            const int32* Material = SplitGroups.Find(Description.GetTrianglePolygonGroup(Face));
+            if (!Material)
+                break;
+            const auto Import =
+                Description.VertexAttributes().GetAttributesRef<int32>(MeshAttribute::Vertex::ImportPointIndex);
+            auto Raw = [&](FVertexID V) {
+                return Import.IsValid() && Import[V] != INDEX_NONE ? Import[V] : V.GetValue();
+            };
+            const auto V = Description.GetTriangleVertices(Face);
+            const auto* Target = Chunks.Find(TriangleKey(*Material, Raw(V[0]), Raw(V[1]), Raw(V[2])));
+            View.FaceOverrides.Add(Face, Target ? *Target : INDEX_NONE);
+            break;
+        }
+        case EPass::Done:
+            return true;
+        }
+    }
+    return Pass == EPass::Done;
+}
+
 FWyMeshSlotView WyMeshSlotView(UObject* Object, int32 Lod, const FMeshDescription& Description)
 {
-    FWyMeshSlotView View;
-    auto Add = [&View](const auto& Slot)
+    FWyMeshSlotReader Reader;
+    while (!Reader.Step(Object, Lod, Description))
     {
-        const FName Imported = Slot.ImportedMaterialSlotName.IsNone() ? Slot.MaterialSlotName : Slot.ImportedMaterialSlotName;
-        FString Path = Slot.MaterialInterface ? Slot.MaterialInterface->GetOutermost()->GetName() : FString();
-        // The old bridge wrote BOTH names as Material_<global index>. An editor
-        // slot with just a matching display name (or no name) is still a real slot.
-        const FString OldName = FString::Printf(TEXT("Material_%d"), View.Slots.Num());
-        const bool LegacyPlaceholder = !Slot.MaterialInterface &&
-            Slot.MaterialSlotName.ToString().Equals(OldName, ESearchCase::CaseSensitive) &&
-            Slot.ImportedMaterialSlotName.ToString().Equals(OldName, ESearchCase::CaseSensitive);
-        View.Slots.Add({Slot.MaterialSlotName, Imported, MoveTemp(Path), LegacyPlaceholder});
-    };
-    UStaticMesh* Static = Cast<UStaticMesh>(Object);
-    USkeletalMesh* Skel = Cast<USkeletalMesh>(Object);
-    TMap<int32, int32> SkeletalRemap;
-    TSet<int32> SplitMaterials;
-    TMap<FIntVector4, int32> ChunkFaces;
-    if (Static)
-        for (const auto& Slot : Static->GetStaticMaterials()) Add(Slot);
-    if (Skel)
-    {
-        for (const auto& Slot : Skel->GetMaterials()) Add(Slot);
-        const auto* Info = Skel->GetLODInfo(Lod);
-        const auto* Model = Skel->GetImportedModel();
-        if (Info && Model && Model->LODModels.IsValidIndex(Lod))
-        {
-            const auto& ModelLOD = Model->LODModels[Lod];
-            const auto& Sections = ModelLOD.Sections;
-            auto Actual = [&](int32 Section)
-            {
-                return Info->LODMaterialMap.IsValidIndex(Section) && View.Slots.IsValidIndex(Info->LODMaterialMap[Section])
-                    ? Info->LODMaterialMap[Section] : int32(Sections[Section].MaterialIndex);
-            };
-            for (int32 I = 0; I < Sections.Num(); ++I)
-            {
-                const int32 Source = Sections[I].MaterialIndex, Target = Actual(I);
-                if (const auto* Other = SkeletalRemap.Find(Source); Other && *Other != Target)
-                    SplitMaterials.Add(Source);
-                SkeletalRemap.Add(Source, Target);
-            }
-            for (int32 I = 0; I < Sections.Num() && !SplitMaterials.IsEmpty(); ++I)
-            {
-                const auto& Section = Sections[I];
-                if (!SplitMaterials.Contains(Section.MaterialIndex))
-                    continue;
-                const int32 Target = Actual(I);
-                for (uint32 Face = 0; Face < Section.NumTriangles; ++Face)
-                {
-                    const int32 First = Section.BaseIndex + Face * 3;
-                    if (!ModelLOD.IndexBuffer.IsValidIndex(First + 2)) continue;
-                    FIntVector V = FIntVector::ZeroValue;
-                    bool Valid = true;
-                    for (int32 K = 0; K < 3; ++K)
-                    {
-                        const int32 RenderVertex = ModelLOD.IndexBuffer[First + K];
-                        if (!ModelLOD.MeshToImportVertexMap.IsValidIndex(RenderVertex)) { Valid = false; break; }
-                        V[K] = ModelLOD.MeshToImportVertexMap[RenderVertex];
-                    }
-                    if (!Valid) continue;
-                    const auto Key = TriangleKey(Section.MaterialIndex, V.X, V.Y, V.Z);
-                    int32& Found = ChunkFaces.FindOrAdd(Key, Target);
-                    if (Found != Target) Found = INDEX_NONE;
-                }
-            }
-        }
     }
-    const auto Names = FStaticMeshConstAttributes(Description).GetPolygonGroupMaterialSlotNames();
-    int32 SectionIndex = 0;
-    for (auto Group : Description.PolygonGroups().GetElementIDs())
-    {
-        if (!Static && Description.GetNumPolygonGroupTriangles(Group) == 0)
-            continue;
-        const FName Name = Names[Group];
-        int32 Index = View.Slots.IndexOfByPredicate([&](const auto& S) { return S.Imported == Name; });
-        if (Index == INDEX_NONE)
-            Index = View.Slots.IndexOfByPredicate([&](const auto& S) { return S.Display == Name; });
-        if (Index == INDEX_NONE && View.Slots.IsValidIndex(Group.GetValue()))
-            Index = Group.GetValue();
-        // UE's skeletal builder remaps imported names on LOD0 only. Higher
-        // LODs render by polygon group index, then apply the optional section override.
-        if (Skel && Lod > 0)
-            Index = Group.GetValue();
-        if (Static)
-            Index = Static->GetSectionInfoMap().Get(Lod, SectionIndex).MaterialIndex;
-        else if (SplitMaterials.Contains(Index))
-        {
-            const auto Import = Description.VertexAttributes().GetAttributesRef<int32>(MeshAttribute::Vertex::ImportPointIndex);
-            for (auto Face : Description.GetPolygonGroupTriangles(Group))
-            {
-                const auto Vertices = Description.GetTriangleVertices(Face);
-                auto Raw = [&](FVertexID V) { return Import.IsValid() && Import[V] != INDEX_NONE ? Import[V] : V.GetValue(); };
-                const auto* Found = ChunkFaces.Find(TriangleKey(Index, Raw(Vertices[0]), Raw(Vertices[1]), Raw(Vertices[2])));
-                View.FaceOverrides.Add(Face, Found ? *Found : INDEX_NONE);
-            }
-        }
-        else if (const auto* Override = SkeletalRemap.Find(Index))
-            Index = *Override;
-        View.Groups.Add(Group, Index);
-        ++SectionIndex;
-    }
-    return View;
+    return MoveTemp(Reader.View);
 }
 
 bool WyBakeSkeletalSectionOverrides(FMeshDescription& Description, const FWyMeshSlotView& View, FString& Why)

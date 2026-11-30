@@ -1,37 +1,39 @@
 #include "BridgeAssets.h"
-#include "BridgeMaterials.h"
-#include "BridgeMeshSlots.h"
-#include "Materials/MaterialInterface.h"
-#include "BridgeAnimBlueprint.h"
-#include "BridgeVehicleBlueprint.h"
 #include "Animation/AnimBlueprint.h"
-#include "BlueprintEditorSettings.h"
 #include "Animation/Skeleton.h"
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "BlueprintEditorSettings.h"
+#include "BridgeAnimBlueprint.h"
+#include "BridgeMaterials.h"
+#include "BridgeMeshSlots.h"
+#include "BridgeVehicleBlueprint.h"
+#include "Chaos/Convex.h"
+#include "CompGeom/ConvexHull3.h"
 #include "Editor.h"
-#include "Engine/StaticMesh.h"
+#include "Editor/TransBuffer.h"
 #include "Engine/SkeletalMesh.h"
-#include "StaticMeshAttributes.h"
-#include "SkeletalMeshAttributes.h"
-#include "StaticMeshCompiler.h"
-#include "SkeletalMeshCompiler.h"
-#include "Rendering/SkeletalMeshModel.h"
-#include "Rendering/SkeletalMeshLODModel.h"
-#include "Rendering/SkeletalMeshRenderData.h"
+#include "Engine/StaticMesh.h"
+#include "Materials/MaterialInterface.h"
 #include "MeshElementRemappings.h"
+#include "Misc/Change.h"
+#include "Misc/PackageName.h"
+#include "Misc/ScopedSlowTask.h"
+#include "Misc/SecureHash.h"
 #include "PhysicsEngine/PhysicsAsset.h"
 #include "PhysicsEngine/SkeletalBodySetup.h"
 #include "ReferenceSkeleton.h"
+#include "Rendering/SkeletalMeshLODModel.h"
+#include "Rendering/SkeletalMeshModel.h"
+#include "Rendering/SkeletalMeshRenderData.h"
 #include "ScopedTransaction.h"
-#include "Misc/PackageName.h"
-#include "Misc/Change.h"
-#include "Misc/ScopedSlowTask.h"
-#include "Editor/TransBuffer.h"
+#include "Serialization/BufferArchive.h"
+#include "Serialization/JsonSerializer.h"
+#include "SkeletalMeshAttributes.h"
+#include "SkeletalMeshCompiler.h"
+#include "StaticMeshAttributes.h"
+#include "StaticMeshCompiler.h"
 #include "UObject/Package.h"
 #include "UObject/SoftObjectPath.h"
-#include "Serialization/JsonSerializer.h"
-#include "CompGeom/ConvexHull3.h"
-#include "Chaos/Convex.h"
 
 #define LOCTEXT_NAMESPACE "WyVehicleBridgeAssets"
 
@@ -466,83 +468,28 @@ bool ParseMesh(const JObject &D, const FReferenceSkeleton *Ref, FMeshInput &M, F
     return true;
 }
 
-bool PartOwners(const FMeshDescription &M, TMap<FVertexID, int32> &Owner, TArray<FString> &Names, FString &Why)
+class FPartOwnership
 {
-    Owner.Reset();
-    Names.Reset();
-    FSkeletalMeshConstAttributes A(M);
-    const auto Stable = M.VertexAttributes().GetAttributesRef<FName>(PartNameAttribute);
-    const auto Legacy = M.VertexAttributes().GetAttributesRef<int32>(OwnerAttribute);
-    TArray<FName> LegacyNames;
-    TMap<FVertexID, FName> RangeNames;
+    enum class EPhase
+    {
+        SourceParts,
+        Vertices,
+        Triangles,
+        Components,
+        Assign,
+        Done
+    };
+    EPhase Phase = EPhase::SourceParts;
+    int32 Cursor = 0, SourceRangeOffset = 0;
+    bool bValidLegacyNames = true;
+    TArray<FName> LegacyNames, Known;
     TSet<FName> Unique;
-    bool LegacyNamesValid = A.HasSourceGeometryParts();
-    if (A.HasSourceGeometryParts())
-    {
-        const auto PartNames = A.GetSourceGeometryPartNames();
-        const auto Ranges = A.GetSourceGeometryPartVertexOffsetAndCounts();
-        for (auto P : A.SourceGeometryParts().GetElementIDs())
-        {
-            const FName Name = PartNames[P];
-            LegacyNamesValid &= !Name.IsNone() && !Unique.Contains(Name);
-            Unique.Add(Name);
-            LegacyNames.Add(Name);
-            // Range ownership is a compatibility route for untouched imported
-            // meshes only. Never reinterpret a new vertex's empty persistent ID
-            // by its current (possibly compacted or reordered) numeric index.
-            if (!Stable.IsValid() && !Legacy.IsValid())
-            {
-                const auto Range = Ranges[P];
-                if (Range.Num() != 2 || Range[0] < 0 || Range[1] < 0 || int64(Range[0]) + Range[1] > MAX_int32)
-                {
-                    Why = TEXT("Invalid legacy source part range");
-                    return false;
-                }
-                for (int32 I = 0; I < Range[1]; ++I)
-                {
-                    const FVertexID V(Range[0] + I);
-                    if (!M.IsVertexValid(V) || RangeNames.Contains(V))
-                    {
-                        Why = TEXT("Stale or overlapping legacy source part range");
-                        return false;
-                    }
-                    RangeNames.Add(V, Name);
-                }
-            }
-        }
-    }
-
-    TArray<FVertexID> Vertices;
+    TMap<FVertexID, FName> RangeNames;
     TArray<int32> Parents;
-    TArray<FName> Known;
-    TMap<FVertexID, int32> Dense;
-    for (const auto V : M.Vertices().GetElementIDs())
-    {
-        const int32 Index = Vertices.Add(V);
-        Dense.Add(V, Index);
-        Parents.Add(Index);
-        FName Name = Stable.IsValid() ? Stable[V] : NAME_None;
-        if (Name.IsNone() && Legacy.IsValid() && Legacy[V] != INDEX_NONE)
-        {
-            if (!LegacyNamesValid || !LegacyNames.IsValidIndex(Legacy[V]))
-            {
-                Why = TEXT("Legacy vertex part identity is invalid");
-                return false;
-            }
-            Name = LegacyNames[Legacy[V]];
-        }
-        if (Name.IsNone() && !Stable.IsValid() && !Legacy.IsValid())
-        {
-            if (!LegacyNamesValid)
-            {
-                Why = TEXT("Source part identity metadata is missing or ambiguous");
-                return false;
-            }
-            Name = RangeNames.FindRef(V);
-        }
-        Known.Add(Name);
-    }
-    auto FindRoot = [&](int32 I)
+    TMap<int32, FName> Components;
+    TMap<FName, int32> PartIndices;
+
+    int32 Root(int32 I)
     {
         while (Parents[I] != I)
         {
@@ -550,142 +497,300 @@ bool PartOwners(const FMeshDescription &M, TMap<FVertexID, int32> &Owner, TArray
             I = Parents[I];
         }
         return I;
-    };
-    for (const auto T : M.Triangles().GetElementIDs())
-    {
-        const auto Vs = M.GetTriangleVertices(T);
-        const int32 First = FindRoot(Dense[Vs[0]]);
-        for (int32 C = 1; C < 3; ++C)
-            Parents[FindRoot(Dense[Vs[C]])] = First;
     }
-    TMap<int32, FName> ComponentNames;
-    for (int32 I = 0; I < Vertices.Num(); ++I)
+    void Next(EPhase NewPhase)
     {
-        if (Known[I].IsNone())
-            continue;
-        const int32 Component = FindRoot(I);
-        if (const auto *Existing = ComponentNames.Find(Component))
-        {
-            if (*Existing != Known[I])
-            {
-                Why = TEXT("Connected geometry contains more than one part identity");
-                return false;
-            }
-        }
-        else
-            ComponentNames.Add(Component, Known[I]);
+        Phase = NewPhase;
+        Cursor = 0;
     }
-    // Retain source-part display order when it is available, but not its ranges.
-    TSet<FName> Used;
-    for (const auto &Pair : ComponentNames)
-        Used.Add(Pair.Value);
-    for (const auto Name : LegacyNames)
-        if (Used.Contains(Name))
-            Names.AddUnique(Name.ToString());
-    for (int32 I = 0; I < Vertices.Num(); ++I)
+
+  public:
+    TMap<FVertexID, int32> Owners;
+    TArray<FString> Names;
+    FString Why;
+
+    // No UE element iterators or attribute views survive the current slice.
+    bool Step(const FMeshDescription& M)
     {
-        const auto *Name = ComponentNames.Find(FindRoot(I));
-        if (!Name)
+        const FSkeletalMeshConstAttributes A(M);
+        const auto Stable = M.VertexAttributes().GetAttributesRef<FName>(PartNameAttribute);
+        const auto Legacy = M.VertexAttributes().GetAttributesRef<int32>(OwnerAttribute);
+        const bool bUseRanges = !Stable.IsValid() && !Legacy.IsValid();
+        int32 Budget = 512;
+        while (Budget-- > 0 && Why.IsEmpty())
         {
-            Why = TEXT("Connected geometry has no uniquely known part identity");
-            return false;
-        }
-        const int32 Part = Names.AddUnique(Name->ToString());
-        Owner.Add(Vertices[I], Part);
-    }
-    return true;
-}
-JObject ReadMesh(const FMeshDescription &M, const TSet<FVertexID> *Selected, const FReferenceSkeleton *Ref,
-                 const FWyMeshSlotView& SlotView, const FWyLocalSlots* Scope, const FVehicle& Vehicle)
-{
-    FWyReadSlotScope Materials(SlotView, Scope);
-    const auto LocalIds = M.TriangleAttributes().GetAttributesRef<int32>(WyLocalFaceMaterialID);
-    FStaticMeshConstAttributes A(M);
-    JArray Positions, Triangles, Normals, Colors, Tangents, Weights;
-    TArray<JArray> UVs;
-    UVs.SetNum(A.GetVertexInstanceUVs().GetNumChannels());
-    // A shared skeletal LOD has one global UV channel count, while each Max
-    // part may have fewer. Keep the original count only for zero-filled padding.
-    const auto OriginalUVCounts = M.VertexAttributes().GetAttributesRef<int32>(UVCountAttribute);
-    int32 UVCount = 1;
-    bool KnownUVCount = OriginalUVCounts.IsValid();
-    TMap<FVertexID, int32> Index;
-    for (auto V : M.Vertices().GetElementIDs())
-        if (!Selected || Selected->Contains(V))
-        {
-            if (KnownUVCount)
+            switch (Phase)
             {
-                const int32 Count = OriginalUVCounts[V];
-                if (Count < 1 || Count > UVs.Num())
-                    KnownUVCount = false;
-                else
-                    UVCount = FMath::Max(UVCount, Count);
-            }
-            Index.Add(V, Positions.Num());
-            Positions.Add(JA(Vec(FVector(A.GetVertexPositions()[V]))));
-            if (Ref)
-            {
-                JArray Influences;
-                FSkeletalMeshConstAttributes SA(M);
-                for (auto W : SA.GetVertexSkinWeights().Get(V))
+            case EPhase::SourceParts: {
+                if (!A.HasSourceGeometryParts() || Cursor >= A.SourceGeometryParts().GetArraySize())
                 {
-                    auto O = MakeShared<FJsonObject>();
-                    int32 B = W.GetBoneIndex();
-                    O->SetStringField(TEXT("bone"),
-                                      B >= 0 && B < Ref->GetNum() ? Ref->GetBoneName(B).ToString() : TEXT(""));
-                    O->SetNumberField(TEXT("weight"), W.GetWeight());
-                    Influences.Add(JV(O));
+                    bValidLegacyNames &= A.HasSourceGeometryParts();
+                    Parents.Init(INDEX_NONE, M.Vertices().GetArraySize());
+                    Known.SetNum(M.Vertices().GetArraySize());
+                    Next(EPhase::Vertices);
+                    break;
                 }
-                Weights.Add(JA(Influences));
+                const FSourceGeometryPartID Part(Cursor);
+                if (!A.SourceGeometryParts().IsValid(Part))
+                {
+                    ++Cursor;
+                    break;
+                }
+                const FName Name = A.GetSourceGeometryPartNames()[Part];
+                if (SourceRangeOffset == 0)
+                {
+                    bValidLegacyNames &= !Name.IsNone() && !Unique.Contains(Name);
+                    Unique.Add(Name);
+                    LegacyNames.Add(Name);
+                }
+                if (bUseRanges)
+                {
+                    const auto Range = A.GetSourceGeometryPartVertexOffsetAndCounts()[Part];
+                    if (Range.Num() != 2 || Range[0] < 0 || Range[1] < 0 || int64(Range[0]) + Range[1] > MAX_int32)
+                    {
+                        Why = TEXT("Invalid legacy source part range");
+                        break;
+                    }
+                    while (SourceRangeOffset < Range[1] && Budget >= 0)
+                    {
+                        const FVertexID V(Range[0] + SourceRangeOffset++);
+                        if (!M.IsVertexValid(V) || RangeNames.Contains(V))
+                        {
+                            Why = TEXT("Stale or overlapping legacy source part range");
+                            break;
+                        }
+                        RangeNames.Add(V, Name);
+                        --Budget;
+                    }
+                    if (SourceRangeOffset < Range[1])
+                        break;
+                }
+                SourceRangeOffset = 0;
+                ++Cursor;
+                break;
+            }
+            case EPhase::Vertices: {
+                if (Cursor >= Known.Num())
+                {
+                    Next(EPhase::Triangles);
+                    break;
+                }
+                const FVertexID V(Cursor++);
+                if (!M.IsVertexValid(V))
+                    break;
+                Parents[V.GetValue()] = V.GetValue();
+                FName Name = Stable.IsValid() ? Stable[V] : NAME_None;
+                if (Name.IsNone() && Legacy.IsValid() && Legacy[V] != INDEX_NONE)
+                {
+                    if (!bValidLegacyNames || !LegacyNames.IsValidIndex(Legacy[V]))
+                    {
+                        Why = TEXT("Legacy vertex part identity is invalid");
+                        break;
+                    }
+                    Name = LegacyNames[Legacy[V]];
+                }
+                if (bUseRanges)
+                {
+                    if (!bValidLegacyNames)
+                    {
+                        Why = TEXT("Source part identity metadata is missing or ambiguous");
+                        break;
+                    }
+                    Name = RangeNames.FindRef(V);
+                }
+                Known[V.GetValue()] = Name;
+                break;
+            }
+            case EPhase::Triangles: {
+                if (Cursor >= M.Triangles().GetArraySize())
+                {
+                    Next(EPhase::Components);
+                    break;
+                }
+                const FTriangleID T(Cursor++);
+                if (!M.IsTriangleValid(T))
+                    break;
+                const auto Vs = M.GetTriangleVertices(T);
+                if (!Parents.IsValidIndex(Vs[0].GetValue()) || !Parents.IsValidIndex(Vs[1].GetValue()) ||
+                    !Parents.IsValidIndex(Vs[2].GetValue()) || Parents[Vs[0].GetValue()] == INDEX_NONE ||
+                    Parents[Vs[1].GetValue()] == INDEX_NONE || Parents[Vs[2].GetValue()] == INDEX_NONE)
+                {
+                    Why = TEXT("Topology changed while resolving source part ownership");
+                    break;
+                }
+                const int32 First = Root(Vs[0].GetValue());
+                for (int32 K = 1; K < 3; ++K)
+                    Parents[Root(Vs[K].GetValue())] = First;
+                break;
+            }
+            case EPhase::Components: {
+                if (Cursor >= Known.Num())
+                {
+                    TSet<FName> Used;
+                    for (const auto& Pair : Components)
+                        Used.Add(Pair.Value);
+                    for (FName Name : LegacyNames)
+                        if (Used.Contains(Name) && !PartIndices.Contains(Name))
+                            PartIndices.Add(Name, Names.Add(Name.ToString()));
+                    Next(EPhase::Assign);
+                    break;
+                }
+                const int32 I = Cursor++;
+                if (Known[I].IsNone())
+                    break;
+                FName& Name = Components.FindOrAdd(Root(I), Known[I]);
+                if (Name != Known[I])
+                    Why = TEXT("Connected geometry contains more than one part identity");
+                break;
+            }
+            case EPhase::Assign: {
+                if (Cursor >= Known.Num())
+                {
+                    Next(EPhase::Done);
+                    break;
+                }
+                const FVertexID V(Cursor++);
+                if (!M.IsVertexValid(V))
+                    break;
+                if (Parents[V.GetValue()] == INDEX_NONE)
+                {
+                    Why = TEXT("Topology changed while resolving source part ownership");
+                    break;
+                }
+                const auto* Name = Components.Find(Root(V.GetValue()));
+                if (!Name)
+                {
+                    Why = TEXT("Connected geometry has no uniquely known part identity");
+                    break;
+                }
+                int32& Part = PartIndices.FindOrAdd(*Name, INDEX_NONE);
+                if (Part == INDEX_NONE)
+                    Part = Names.Add(Name->ToString());
+                Owners.Add(V, Part);
+                break;
+            }
+            case EPhase::Done:
+                return true;
             }
         }
-    JArray MaterialIds;
-    int32 TriangleIndex = 0;
-    for (FScopedSlowTask Faces(M.Triangles().Num(), LOCTEXT("ReadFaces", "读取三角形与顶点属性"));
-         auto T : M.Triangles().GetElementIDs())
+        return !Why.IsEmpty() || Phase == EPhase::Done;
+    }
+};
+
+bool PartOwners(const FMeshDescription& M, TMap<FVertexID, int32>& Owner, TArray<FString>& Names, FString& Why)
+{
+    FPartOwnership Parts;
+    while (!Parts.Step(M))
     {
-        EnterGeometryBatch(Faces, TriangleIndex++, M.Triangles().Num());
-        auto V = M.GetTriangleVertices(T);
-        if (!Index.Contains(V[0]) || !Index.Contains(V[1]) || !Index.Contains(V[2]))
-            continue;
-        Triangles.Add(JA({JN(Index[V[0]]), JN(Index[V[1]]), JN(Index[V[2]])}));
-        const int32 MaterialId = Materials.ReadFace(T, M.GetTrianglePolygonGroup(T), LocalIds.IsValid() ? LocalIds[T] : INDEX_NONE);
-        if (MaterialId == INDEX_NONE)
-            return nullptr;
-        MaterialIds.Add(JN(MaterialId));
-        for (auto VI : M.GetTriangleVertexInstances(T))
+    }
+    Owner = MoveTemp(Parts.Owners);
+    Names = MoveTemp(Parts.Names);
+    Why = MoveTemp(Parts.Why);
+    return Why.IsEmpty();
+}
+
+struct FPartPayload
+{
+    FString Name, Kind, Why;
+    int32 Lod = 0;
+    FWyReadSlotScope Materials;
+    TMap<FVertexID, int32> Indices;
+    JArray Positions, Triangles, Normals, Colors, Tangents, MaterialIds, Weights;
+    TArray<JArray> UVs;
+    bool KnownUVCount;
+    int32 UVCount = 1;
+
+    FPartPayload(FString InName, bool Skeletal, int32 InLod, const FMeshDescription& M, const FWyMeshSlotView& View,
+                 const FWyLocalSlots* Slots)
+        : Name(MoveTemp(InName)), Kind(Skeletal ? TEXT("skeletalPart") : TEXT("staticMesh")), Lod(InLod),
+          Materials(View, Slots), KnownUVCount(M.VertexAttributes().HasAttribute(UVCountAttribute))
+    {
+        UVs.SetNum(FStaticMeshConstAttributes(M).GetVertexInstanceUVs().GetNumChannels());
+    }
+    void Vertex(FVertexID V, const FStaticMeshConstAttributes& A, const FMeshDescription& M,
+                const FReferenceSkeleton* Ref)
+    {
+        Indices.Add(V, Positions.Num());
+        Positions.Add(JA(Vec(FVector(A.GetVertexPositions()[V]))));
+        if (KnownUVCount)
+        {
+            const auto Counts = M.VertexAttributes().GetAttributesRef<int32>(UVCountAttribute);
+            const int32 Count = Counts.IsValid() ? Counts[V] : 0;
+            if (Count < 1 || Count > UVs.Num())
+                KnownUVCount = false;
+            else
+                UVCount = FMath::Max(UVCount, Count);
+        }
+        if (Ref)
+        {
+            JArray Influences;
+            const FSkeletalMeshConstAttributes Skin(M);
+            for (auto W : Skin.GetVertexSkinWeights().Get(V))
+            {
+                auto O = MakeShared<FJsonObject>();
+                const int32 B = W.GetBoneIndex();
+                O->SetStringField(TEXT("bone"),
+                                  B >= 0 && B < Ref->GetNum() ? Ref->GetBoneName(B).ToString() : TEXT(""));
+                O->SetNumberField(TEXT("weight"), W.GetWeight());
+                Influences.Add(JV(O));
+            }
+            Weights.Add(MakeShared<FJsonValueArray>(MoveTemp(Influences)));
+        }
+    }
+    void Face(FTriangleID T, const FStaticMeshConstAttributes& A, const FMeshDescription& M)
+    {
+        if (!Why.IsEmpty())
+            return;
+        const auto V = M.GetTriangleVertices(T);
+        const auto Local = M.TriangleAttributes().GetAttributesRef<int32>(WyLocalFaceMaterialID);
+        const int32 Id = Materials.ReadFace(T, M.GetTrianglePolygonGroup(T), Local.IsValid() ? Local[T] : INDEX_NONE);
+        if (Id == INDEX_NONE)
+        {
+            Why = TEXT("网格分段的材质覆盖无法唯一映射到源三角形。");
+            return;
+        }
+        Triangles.Add(
+            JA({JN(Indices.FindChecked(V[0])), JN(Indices.FindChecked(V[1])), JN(Indices.FindChecked(V[2]))}));
+        MaterialIds.Add(JN(Id));
+        for (const auto VI : M.GetTriangleVertexInstances(T))
         {
             Normals.Add(JA(Vec(FVector(A.GetVertexInstanceNormals()[VI]))));
             Colors.Add(JA(Vec4(A.GetVertexInstanceColors()[VI])));
-            FVector3f Tangent = A.GetVertexInstanceTangents()[VI];
-            Tangents.Add(JA({JN(Tangent.X), JN(Tangent.Y), JN(Tangent.Z), JN(A.GetVertexInstanceBinormalSigns()[VI])}));
+            const FVector3f Tan = A.GetVertexInstanceTangents()[VI];
+            Tangents.Add(JA({JN(Tan.X), JN(Tan.Y), JN(Tan.Z), JN(A.GetVertexInstanceBinormalSigns()[VI])}));
             for (int32 Ch = 0; Ch < UVs.Num(); ++Ch)
             {
-                FVector2f U = A.GetVertexInstanceUVs().Get(VI, Ch);
+                const auto U = A.GetVertexInstanceUVs().Get(VI, Ch);
                 if (U != FVector2f::ZeroVector)
                     UVCount = FMath::Max(UVCount, Ch + 1);
                 UVs[Ch].Add(JA({JN(U.X), JN(U.Y)}));
             }
         }
     }
-    if (KnownUVCount)
-        UVs.SetNum(UVCount);
-    JArray Channels;
-    for (const auto &Channel : UVs)
-        Channels.Add(JA(Channel));
-    auto D = MakeShared<FJsonObject>();
-    D->SetArrayField(TEXT("positions"), Positions);
-    D->SetArrayField(TEXT("triangles"), Triangles);
-    D->SetArrayField(TEXT("uvs"), Channels);
-    D->SetArrayField(TEXT("normals"), Normals);
-    D->SetArrayField(TEXT("colors"), Colors);
-    D->SetArrayField(TEXT("tangents"), Tangents);
-    D->SetArrayField(TEXT("materialIds"), MaterialIds);
-    D->SetArrayField(TEXT("materialSlots"), Materials.ToJson(Vehicle.Base, Vehicle.Name));
-    if (Ref)
-        D->SetArrayField(TEXT("weights"), Weights);
-    return D;
-}
+    JObject Finish(const FVehicle& Vehicle)
+    {
+        if (!Why.IsEmpty())
+            return Unmatched(Kind, Name, Lod, Why);
+        const bool Skeletal = Kind == TEXT("skeletalPart");
+        auto Data = MakeShared<FJsonObject>();
+        if (KnownUVCount)
+            UVs.SetNum(FMath::Min(UVs.Num(), UVCount));
+        JArray Channels;
+        for (auto& UV : UVs)
+            Channels.Add(MakeShared<FJsonValueArray>(MoveTemp(UV)));
+        Data->SetArrayField(TEXT("positions"), MoveTemp(Positions));
+        Data->SetArrayField(TEXT("triangles"), MoveTemp(Triangles));
+        Data->SetArrayField(TEXT("uvs"), MoveTemp(Channels));
+        Data->SetArrayField(TEXT("normals"), MoveTemp(Normals));
+        Data->SetArrayField(TEXT("colors"), MoveTemp(Colors));
+        Data->SetArrayField(TEXT("tangents"), MoveTemp(Tangents));
+        Data->SetArrayField(TEXT("materialIds"), MoveTemp(MaterialIds));
+        Data->SetArrayField(TEXT("materialSlots"), Materials.ToJson(Vehicle.Base, Vehicle.Name));
+        if (Skeletal)
+            Data->SetArrayField(TEXT("weights"), MoveTemp(Weights));
+        return Item(Kind, Name, Lod, Data);
+    }
+};
 
 void RepairUVIndices(FMeshDescription &M)
 {
@@ -1073,67 +1178,165 @@ bool BuildConvexSurface(TArray<FVector> &Points, TArray<FIntVector> &Faces, FStr
     Points = MoveTemp(Compact);
     return true;
 }
-JObject ReadPhysics(UPhysicsAsset *Physics, const FVehicle &V)
+JObject ReadConvex(const FKConvexElem& Elem, const FTransform& Body, FString& Why)
 {
-    int32 BodyIndex = Physics->FindBodyIndex(TEXT("Body"));
-    if (!Physics->SkeletalBodySetups.IsValidIndex(BodyIndex))
-        return nullptr;
-    const auto *B = Physics->SkeletalBodySetups[BodyIndex].Get();
-    if (!B)
-        return nullptr;
-    if (B->AggGeom.GetElementCount() != B->AggGeom.ConvexElems.Num())
-        return Unmatched(TEXT("physics"), TEXT("BodyCollider"), 0,
-                         TEXT("Body contains non-convex primitive types; explicit conversion is required"));
-    FReferenceSkeleton Ref;
-    const int32 Bone = PhysicsReference(Physics, V, Ref) ? VehicleBodyBone(Ref) : INDEX_NONE;
-    if (Bone == INDEX_NONE)
-        return Unmatched(TEXT("physics"), TEXT("BodyCollider"), 0, TEXT("Root/Body reference transform is unavailable"));
-    const FTransform Body = BoneTransform(Ref, Bone);
-    JArray Shapes;
-    for (const auto &Elem : B->AggGeom.ConvexElems)
+    TArray<FVector> Points = Elem.VertexData;
+    TArray<FIntVector> Faces;
+    // PhAT draws VertexData and IndexData in element space. Cooking can
+    // simplify that surface even when the author has made no changes.
+    const bool HasEditorVertices = !Points.IsEmpty();
+    if (HasEditorVertices)
     {
-        TArray<FVector> Points = Elem.VertexData;
-        TArray<FIntVector> Faces;
-        // PhAT draws VertexData and IndexData in element space. Cooking can
-        // simplify that surface even when the author has made no changes.
-        const bool HasEditorVertices = !Points.IsEmpty();
-        if (HasEditorVertices)
-        {
-            if (Elem.IndexData.Num() % 3 == 0)
-                for (int32 I = 0; I < Elem.IndexData.Num(); I += 3)
-                    Faces.Emplace(Elem.IndexData[I], Elem.IndexData[I + 1], Elem.IndexData[I + 2]);
-        }
-        else if (const auto &Convex = Elem.GetChaosConvexMesh())
-        {
-            // GetCookInfo already applied the element transform to these points.
-            for (int32 I = 0; I < Convex->NumVertices(); ++I)
-                Points.Add(FVector(Convex->GetVertex(I)));
-        }
-        FString HullError;
-        if (!BuildConvexSurface(Points, Faces, HullError))
-            return Unmatched(TEXT("physics"), TEXT("BodyCollider"), 0,
-                             FString::Printf(TEXT("碰撞子节点“%s”：%s"), *Elem.GetName().ToString(), *HullError));
-        JArray Positions, Triangles;
-        const FTransform Element = HasEditorVertices ? Elem.GetTransform() : FTransform::Identity;
-        for (const auto &P : Points)
-            Positions.Add(JA(Vec(Body.TransformPosition(Element.TransformPosition(P)))));
-        const bool Reflected = Body.GetDeterminant() * Element.GetDeterminant() < 0;
-        for (auto F : Faces)
-        {
-            if (Reflected)
-                Swap(F.Y, F.Z);
-            Triangles.Add(JA({JN(F.X), JN(F.Y), JN(F.Z)}));
-        }
-        auto Shape = MakeShared<FJsonObject>();
-        Shape->SetStringField(TEXT("name"), Elem.GetName().ToString());
-        Shape->SetArrayField(TEXT("positions"), Positions);
-        Shape->SetArrayField(TEXT("triangles"), Triangles);
-        Shapes.Add(JV(Shape));
+        if (Elem.IndexData.Num() % 3 == 0)
+            for (int32 I = 0; I < Elem.IndexData.Num(); I += 3)
+                Faces.Emplace(Elem.IndexData[I], Elem.IndexData[I + 1], Elem.IndexData[I + 2]);
     }
-    auto Data = MakeShared<FJsonObject>();
-    Data->SetArrayField(TEXT("shapes"), Shapes);
-    return Item(TEXT("physics"), TEXT("BodyCollider"), 0, Data);
+    else if (const auto& Convex = Elem.GetChaosConvexMesh())
+    {
+        // GetCookInfo already applied the element transform to these points.
+        for (int32 I = 0; I < Convex->NumVertices(); ++I)
+            Points.Add(FVector(Convex->GetVertex(I)));
+    }
+    if (!BuildConvexSurface(Points, Faces, Why))
+        return nullptr;
+    JArray Positions, Triangles;
+    const FTransform Element = HasEditorVertices ? Elem.GetTransform() : FTransform::Identity;
+    for (const auto& P : Points)
+        Positions.Add(JA(Vec(Body.TransformPosition(Element.TransformPosition(P)))));
+    const bool Reflected = Body.GetDeterminant() * Element.GetDeterminant() < 0;
+    for (auto F : Faces)
+    {
+        if (Reflected)
+            Swap(F.Y, F.Z);
+        Triangles.Add(JA({JN(F.X), JN(F.Y), JN(F.Z)}));
+    }
+    auto Shape = MakeShared<FJsonObject>();
+    Shape->SetStringField(TEXT("name"), Elem.GetName().ToString());
+    Shape->SetArrayField(TEXT("positions"), Positions);
+    Shape->SetArrayField(TEXT("triangles"), Triangles);
+    return Shape;
 }
+
+// The editable shape can change in element space without changing a single baked
+// point (for example moving its pivot). Keep the editor version outside data.shapes
+// so Max continues to compare the world-space collision geometry it actually owns.
+FString ConvexSourceRevision(const FKConvexElem& Elem)
+{
+    FBufferArchive Header;
+    FString Name = Elem.GetName().ToString();
+    FTransform Transform = Elem.GetTransform();
+    int32 Vertices = Elem.VertexData.Num(), Indices = Elem.IndexData.Num();
+    Header << Name << Transform << Vertices << Indices;
+    FMD5 Digest;
+    Digest.Update(Header.GetData(), Header.Num());
+    if (Vertices)
+        Digest.Update(reinterpret_cast<const uint8*>(Elem.VertexData.GetData()), Vertices * sizeof(FVector));
+    if (Indices)
+        Digest.Update(reinterpret_cast<const uint8*>(Elem.IndexData.GetData()), Indices * sizeof(int32));
+    uint8 Bytes[16];
+    Digest.Final(Bytes);
+    return BytesToHex(Bytes, UE_ARRAY_COUNT(Bytes));
+}
+
+class FPhysicsRead
+{
+    int32 Cursor = 0, Count = INDEX_NONE;
+    FTransform Body;
+    JArray Shapes, SourceRevisions, Children;
+    TSet<FString> SelectedNames;
+    bool bGroup = true;
+
+  public:
+    void Select(const FString& Id, bool bIncludeGroup)
+    {
+        SelectedNames.Add(Id.RightChop(UE_ARRAY_COUNT(WyHullPrefix) - 1));
+        bGroup = bIncludeGroup;
+    }
+    bool Step(UPhysicsAsset* Physics, const FVehicle& Vehicle, JArray& Items)
+    {
+        int32 BodyIndex = Physics->FindBodyIndex(TEXT("Body"));
+        if (!Physics->SkeletalBodySetups.IsValidIndex(BodyIndex))
+            return true;
+        const USkeletalBodySetup* Setup = Physics->SkeletalBodySetups[BodyIndex];
+        if (!Setup)
+            return true;
+        const auto& Hulls = Setup->AggGeom.ConvexElems;
+        auto Unavailable = [&](const FString& Why) {
+            if (bGroup)
+                Items.Add(JV(Unmatched(TEXT("physics"), TEXT("BodyCollider"), 0, Why)));
+            for (const FString& Name : SelectedNames)
+            {
+                auto Child = Unmatched(TEXT("physicsHull"), Name, 0, Why);
+                Child->SetStringField(TEXT("id"), WyHullPrefix + Name);
+                Child->SetStringField(TEXT("asset"), Vehicle.Physics());
+                Items.Add(JV(Child));
+            }
+            return true;
+        };
+        if (Count == INDEX_NONE)
+        {
+            if (Setup->AggGeom.GetElementCount() != Hulls.Num())
+                return Unavailable(TEXT("Body contains non-convex primitive types; explicit conversion is required"));
+            if (!SelectedNames.IsEmpty())
+            {
+                TSet<FName> Seen;
+                for (const FKConvexElem& Elem : Hulls)
+                {
+                    const FName Name = Elem.GetName();
+                    if (Name.IsNone() || Seen.Contains(Name))
+                        return Unavailable(TEXT("Body 中有未命名或重名的凸包，无法按名称定位单项。"));
+                    Seen.Add(Name);
+                }
+            }
+            FReferenceSkeleton Ref;
+            const int32 Bone = PhysicsReference(Physics, Vehicle, Ref) ? VehicleBodyBone(Ref) : INDEX_NONE;
+            if (Bone == INDEX_NONE)
+                return Unavailable(TEXT("Root/Body reference transform is unavailable"));
+            Body = BoneTransform(Ref, Bone);
+            Count = Hulls.Num();
+        }
+        if (Hulls.Num() != Count)
+            return Unavailable(TEXT("碰撞在读取过程中已改变"));
+        if (Cursor < Count)
+        {
+            const FKConvexElem& Hull = Hulls[Cursor++];
+            const FString Name = Hull.GetName().ToString();
+            const bool bSelected = SelectedNames.Contains(Name);
+            if (!bGroup && !bSelected)
+                return false;
+            FString Why;
+            auto Shape = ReadConvex(Hull, Body, Why);
+            if (!Shape && bGroup)
+                return Unavailable(FString::Printf(TEXT("碰撞子节点“%s”：%s"), *Name, *Why));
+            const auto Source = MakeShared<FJsonValueString>(ConvexSourceRevision(Hull));
+            if (bSelected)
+            {
+                auto Child = Shape ? Item(TEXT("physicsHull"), Name, 0, Shape)
+                                   : Unmatched(TEXT("physicsHull"), Name, 0, Why);
+                Child->SetStringField(TEXT("id"), WyHullPrefix + Name);
+                Child->SetStringField(TEXT("asset"), Vehicle.Physics());
+                if (Shape) Child->SetField(TEXT("hullSourceRevision"), Source);
+                Children.Add(JV(Child));
+            }
+            if (bGroup)
+            {
+                Shapes.Add(JV(Shape));
+                SourceRevisions.Add(Source);
+            }
+            return false;
+        }
+        Items.Append(MoveTemp(Children));
+        if (!bGroup)
+            return true;
+        auto Data = MakeShared<FJsonObject>();
+        Data->SetArrayField(TEXT("shapes"), MoveTemp(Shapes));
+        auto Collider = Item(TEXT("physics"), TEXT("BodyCollider"), 0, Data);
+        Collider->SetArrayField(TEXT("hullSourceRevisions"), MoveTemp(SourceRevisions));
+        Items.Add(JV(Collider));
+        return true;
+    }
+};
+
 bool IsVehicleMeshPart(const FString &Name, bool Skeletal)
 {
     // Tire/Hub need the four digits. On a skeletal part the suffix is optional.
@@ -1153,8 +1356,9 @@ struct FStaticMeshMatch
 {
     UStaticMesh *Mesh = nullptr;
     int32 ConflictLods = 0;
+    bool bCompiling = false;
 };
-FStaticMeshMatch MatchStaticMesh(const FVehicle &V, const FString &Part)
+FStaticMeshMatch MatchStaticMesh(const FVehicle& V, const FString& Part, bool bWaitForBuild = true)
 {
     // A redirector left behind by an editor rename is not a second mesh.
     const auto MeshAt = [](const FString &Package) -> UStaticMesh *
@@ -1166,6 +1370,8 @@ FStaticMeshMatch MatchStaticMesh(const FVehicle &V, const FString &Part)
     auto *Legacy = MeshAt(V.Base / TEXT("StaticMesh") / Part);
     if (Current && Legacy)
     {
+        if (!bWaitForBuild && (Current->IsCompiling() || Legacy->IsCompiling()))
+            return {nullptr, 0, true};
         TArray<UStaticMesh *> Wait = {Current, Legacy};
         FStaticMeshCompilingManager::Get().FinishCompilation(Wait);
         return {nullptr, FMath::Max3(1, Current->GetNumSourceModels(), Legacy->GetNumSourceModels())};
@@ -1176,136 +1382,521 @@ FString StaticMeshConflict(const FString &Part)
 {
     return FString::Printf(TEXT("同一车辆目录内存在 SM_%s 和 %s 两个静态网格，无法唯一匹配 Max 部件。"), *Part, *Part);
 }
-JObject Read(const FVehicle &V)
+bool SplitMeshId(const FString& Id, int32& Lod, FString& Part)
 {
-    FScopedSlowTask Progress(5.f, LOCTEXT("ReadAssets", "读取车辆资源"));
-    Progress.Visibility = ESlowTaskVisibility::ForceVisible;
-    Progress.EnterProgressFrame(1.f, LOCTEXT("ReadSkeleton", "读取骨骼"));
-    JArray Items;
-    if (auto *Skeleton = Cast<USkeleton>(FindAsset(V.SkeletonPath)))
+    int32 Separator;
+    if (!Id.StartsWith(TEXT("LOD"), ESearchCase::CaseSensitive) || !Id.FindChar(TCHAR('_'), Separator) ||
+        Separator <= 3)
+        return false;
+    const FString Digits = Id.Mid(3, Separator - 3);
+    if (!Digits.IsNumeric() || Digits.Len() > 5)
+        return false;
+    Lod = FCString::Atoi(*Digits);
+    Part = Id.Mid(Separator + 1);
+    return !Part.IsEmpty();
+}
+
+// A LOD is traversed once for all selected parts. Only selected vertices and their
+// face corners become JSON. The cursor contains IDs and owned output, never a
+// UObject attribute view, OBJ pointer, or UE iterator borrowed from a previous tick.
+class FLodRead
+{
+    int32 Lod, Cursor = 0;
+    FString StaticPart, Package;
+    FWyMeshSlotScopes Scopes;
+    FWyMeshSlotReader Slots;
+    FPartOwnership Mapping;
+    TArray<TUniquePtr<FPartPayload>> Parts;
+    enum class EPass
     {
-        auto Root = Item(TEXT("skeleton"), TEXT("Root"), 0, ReadBones(Skeleton->GetReferenceSkeleton()));
-        Root->SetStringField(TEXT("asset"), Skeleton->GetOutermost()->GetName());
-        Items.Add(JV(Root));
+        Ownership,
+        Slots,
+        CreateParts,
+        Vertices,
+        Faces,
+        Finish
+    };
+    EPass Pass;
+    FString FirstBulkId;
+    int32 InitialLods = 0;
+    const FMeshDescription* Identity = nullptr; // comparison only between ticks
+    int32 VertexCount = 0, FaceCount = 0, VertexSpan = 0, FaceSpan = 0;
+
+  public:
+    FLodRead(int32 L, const FString& Part, const FString& Asset)
+        : Lod(L), StaticPart(Part), Package(Asset), Pass(Part.IsEmpty() ? EPass::Ownership : EPass::Slots)
+    {
     }
-    Progress.EnterProgressFrame(2.f, LOCTEXT("ReadSkinned", "读取骨骼网格体"));
-    if (auto *Mesh = Cast<USkeletalMesh>(FindAsset(V.Skeletal())))
+
+    FString BulkId(USkeletalMesh* Skin, UStaticMesh* Static) const
     {
-        TArray<USkinnedAsset *> Wait = {Mesh};
-        FSkinnedAssetCompilingManager::Get().FinishCompilation(Wait);
-        const auto Scopes = WyLoadSlotScopes(Mesh);
-        FScopedSlowTask Lods(Mesh->GetNumSourceModels());
-        for (int32 L = 0; L < Mesh->GetNumSourceModels(); ++L)
+        const auto* Bulk = Skin ? Skin->GetSourceModel(Lod).GetMeshDescriptionBulkData()
+                                : Static->GetSourceModel(Lod).GetMeshDescriptionBulkData();
+        return Bulk && !Bulk->IsEmpty() ? Bulk->GetUnversionedIdString() : FString();
+    }
+
+    bool CanResume(USkeletalMesh* Skin, UStaticMesh* Static, int32 NumLods) const
+    {
+        return !Identity || (NumLods == InitialLods && Lod < NumLods && BulkId(Skin, Static) == FirstBulkId);
+    }
+
+    bool Step(UObject* Object, const FVehicle& Vehicle, const FWyAssetReadScope& Scope, JArray& Out, FString& Error)
+    {
+        auto* Skin = Cast<USkeletalMesh>(Object);
+        auto* Static = Cast<UStaticMesh>(Object);
+        if (!Skin && !Static)
         {
-            Lods.EnterProgressFrame(1.f, FText::Format(LOCTEXT("ReadSkeletalLOD", "读取车身 LOD{0}"), L));
-            auto *M = Mesh->GetMeshDescription(L);
-            FString Why;
-            TMap<FVertexID, int32> Owners;
-            TArray<FString> Names;
-            if (!M || !PartOwners(*M, Owners, Names, Why))
+            Error = TEXT("资源在读取过程中已移除");
+            return true;
+        }
+        const FMeshDescription* M = Skin ? Skin->GetMeshDescription(Lod) : Static->GetMeshDescription(Lod);
+        const FString Prefix = FString::Printf(TEXT("LOD%d_"), Lod);
+        const auto Want = [&](const FString& Id) { return Scope.ItemIds.IsEmpty() || Scope.ItemIds.Contains(Id); };
+        const FString Kind = Skin ? TEXT("skeletalPart") : TEXT("staticMesh");
+        auto Unmapped = [&](const FString& Reason) {
+            if (!Skin)
             {
-                Items.Add(JV(Unmatched(TEXT("skeletalPart"), FString::Printf(TEXT("LOD%d_Unmapped"), L), L,
-                                       M ? Why : TEXT("LOD has no source MeshDescription"))));
-                continue;
+                Out.Add(JV(Unmatched(Kind, Prefix + StaticPart, Lod, Reason)));
+                return;
             }
-            const auto Materials = WyMeshSlotView(Mesh, L, *M);
-            FScopedSlowTask Parts(Names.Num());
-            for (int32 P = 0; P < Names.Num(); ++P)
+            if (Scope.ItemIds.IsEmpty())
             {
-                FString Name = Names[P];
-                Parts.EnterProgressFrame(1.f, FText::FromString(Name));
-                const FString Prefix = FString::Printf(TEXT("LOD%d_"), L);
-                if (!Name.StartsWith(Prefix))
+                Out.Add(JV(Unmatched(Kind, Prefix + TEXT("Unmapped"), Lod, Reason)));
+                return;
+            }
+            for (const FString& Id : Scope.ItemIds)
+                if (Id.StartsWith(Prefix) && !IsVehicleMeshPart(Id.Mid(Prefix.Len()), false))
+                    Out.Add(JV(Unmatched(Kind, Id, Lod, Reason)));
+        };
+        if (!M)
+        {
+            if (Identity)
+                Error = TEXT("网格源在读取过程中已移除");
+            else
+                Unmapped(TEXT("LOD has no source MeshDescription"));
+            return true;
+        }
+        if (!Identity)
+        {
+            Identity = M;
+            InitialLods = Skin ? Skin->GetNumSourceModels() : Static->GetNumSourceModels();
+            FirstBulkId = BulkId(Skin, Static);
+            VertexCount = M->Vertices().Num();
+            FaceCount = M->Triangles().Num();
+            VertexSpan = M->Vertices().GetArraySize();
+            FaceSpan = M->Triangles().GetArraySize();
+        }
+        if (M != Identity || VertexCount != M->Vertices().Num() || FaceCount != M->Triangles().Num() ||
+            VertexSpan != M->Vertices().GetArraySize() || FaceSpan != M->Triangles().GetArraySize())
+        {
+            Error = TEXT("网格源在读取过程中已改变，请重新读取");
+            return true;
+        }
+        if (Pass == EPass::Ownership)
+        {
+            if (!Mapping.Step(*M))
+                return false;
+            if (!Mapping.Why.IsEmpty())
+            {
+                Unmapped(Mapping.Why);
+                return true;
+            }
+            Pass = EPass::Slots;
+        }
+        if (Pass == EPass::Slots)
+        {
+            if (!Slots.Step(Object, Lod, *M))
+                return false;
+            Pass = EPass::CreateParts;
+        }
+        if (Pass == EPass::CreateParts)
+        {
+            Scopes = WyLoadSlotScopes(Object);
+            const int32 NumParts = Skin ? Mapping.Names.Num() : 1;
+            Parts.SetNum(NumParts);
+            for (int32 P = 0; P < NumParts; ++P)
+            {
+                FString Name = Skin ? Mapping.Names[P] : StaticPart;
+                if (Skin && Name.StartsWith(TEXT("LOD")) && !Name.StartsWith(Prefix))
                 {
-                    if (Name.StartsWith(TEXT("LOD")))
-                    {
-                        Items.Add(
-                            JV(Unmatched(TEXT("skeletalPart"), Name, L, TEXT("Source part name disagrees with LOD"))));
-                        continue;
-                    }
-                    Name = Prefix + Name;
-                }
-                if (!IsVehicleMeshPart(Name.Mid(Prefix.Len()), true))
-                {
-                    Items.Add(JV(
-                        Unmatched(TEXT("skeletalPart"), Name, L, TEXT("No vehicle part rule for this source name"))));
+                    if (Want(Name))
+                        Out.Add(JV(Unmatched(Kind, Name, Lod, TEXT("Source part name disagrees with LOD"))));
                     continue;
                 }
-                TSet<FVertexID> Selected;
-                for (const auto &Pair : Owners)
-                    if (Pair.Value == P)
-                        Selected.Add(Pair.Key);
-                const auto Data = ReadMesh(*M, &Selected, &Mesh->GetRefSkeleton(), Materials, Scopes.Find(Name), V);
-                auto Out = Data ? Item(TEXT("skeletalPart"), Name, L, Data) :
-                    Unmatched(TEXT("skeletalPart"), Name, L, TEXT("骨骼网格分段的材质覆盖无法唯一映射到源三角形。"));
-                Out->SetStringField(TEXT("asset"), V.Skeletal());
-                Items.Add(JV(Out));
+                if (!Name.StartsWith(Prefix))
+                    Name = Prefix + Name;
+                if (!Want(Name))
+                    continue;
+                if (Skin && !IsVehicleMeshPart(Name.Mid(Prefix.Len()), true))
+                {
+                    Out.Add(JV(Unmatched(Kind, Name, Lod, TEXT("No vehicle part rule for this source name"))));
+                    continue;
+                }
+                Parts[P] = MakeUnique<FPartPayload>(Name, Skin != nullptr, Lod, *M, Slots.View, Scopes.Find(Name));
             }
+            if (!Parts.ContainsByPredicate([](const auto& P) { return P.IsValid(); }))
+                return true;
+            Pass = EPass::Vertices;
         }
-    }
-    Progress.EnterProgressFrame(1.f, LOCTEXT("ReadStatic", "读取静态网格体"));
-    TArray<FAssetData> Assets;
-    FAssetRegistryModule::GetRegistry().GetAssetsByPath(FName(*(V.Base / TEXT("StaticMesh"))), Assets, false);
-    TSet<FString> KnownParts;
-    for (const auto &Asset : Assets)
-    {
-        FString Part = WyStaticMeshPartName(Asset.AssetName.ToString());
-        if (IsVehicleMeshPart(Part, false))
-            KnownParts.Add(MoveTemp(Part));
-    }
-    TArray<FString> Parts = KnownParts.Array();
-    Parts.Sort();
-    for (FScopedSlowTask StaticMeshes(Parts.Num()); const FString &Part : Parts)
-    {
-        StaticMeshes.EnterProgressFrame(1.f, FText::FromString(Part));
-        const FStaticMeshMatch Match = MatchStaticMesh(V, Part);
-        if (Match.ConflictLods)
+        const FStaticMeshConstAttributes Attributes(*M);
+        // Monitor the time budget between batches. A face may emit several dozen
+        // values for seams, UV channels, tangent handedness, colors and materials.
+        if (Pass == EPass::Vertices)
         {
-            const FString Why = StaticMeshConflict(Part);
-            for (int32 L = 0; L < Match.ConflictLods; ++L)
+            const int32 End = FMath::Min(Cursor + 128, VertexSpan);
+            for (; Cursor < End; ++Cursor)
             {
-                auto Out = Unmatched(TEXT("staticMesh"), FString::Printf(TEXT("LOD%d_%s"), L, *Part), L, Why);
-                Out->SetBoolField(TEXT("assetConflict"), true);
-                Items.Add(JV(Out));
+                const FVertexID V(Cursor);
+                if (!M->IsVertexValid(V))
+                    continue;
+                const int32* Owner = Skin ? Mapping.Owners.Find(V) : nullptr;
+                if (Skin && !Owner)
+                {
+                    Error = TEXT("网格归属在读取过程中已改变");
+                    return true;
+                }
+                if (auto* P = Parts[Skin ? *Owner : 0].Get())
+                    P->Vertex(V, Attributes, *M, Skin ? &Skin->GetRefSkeleton() : nullptr);
             }
-            continue;
+            if (Cursor == VertexSpan)
+            {
+                Cursor = 0;
+                Pass = EPass::Faces;
+            }
+            return false;
         }
-        UStaticMesh *Mesh = Match.Mesh;
-        if (!Mesh)
-            continue;
-        TArray<UStaticMesh *> Wait = {Mesh};
-        FStaticMeshCompilingManager::Get().FinishCompilation(Wait);
-        const auto Scopes = WyLoadSlotScopes(Mesh);
-        FScopedSlowTask Lods(Mesh->GetNumSourceModels());
-        for (int32 L = 0; L < Mesh->GetNumSourceModels(); ++L)
+        if (Pass == EPass::Faces)
         {
-            const FString Name = FString::Printf(TEXT("LOD%d_%s"), L, *Part);
-            Lods.EnterProgressFrame(1.f, FText::FromString(Name));
-            const auto *M = Mesh->GetMeshDescription(L);
-            auto Out = M ? Item(TEXT("staticMesh"), Name, L, ReadMesh(*M, nullptr, nullptr, WyMeshSlotView(Mesh, L, *M), Scopes.Find(Name), V))
-                         : Unmatched(TEXT("staticMesh"), Name, L, TEXT("LOD has no source MeshDescription"));
-            Out->SetStringField(TEXT("asset"), Mesh->GetOutermost()->GetName());
-            Items.Add(JV(Out));
+            const int32 End = FMath::Min(Cursor + 64, FaceSpan);
+            for (; Cursor < End; ++Cursor)
+            {
+                const FTriangleID T(Cursor);
+                if (!M->IsTriangleValid(T))
+                    continue;
+                const auto V = M->GetTriangleVertices(T);
+                const int32* Owner = Skin ? Mapping.Owners.Find(V[0]) : nullptr;
+                if (Skin && !Owner)
+                {
+                    Error = TEXT("网格归属在读取过程中已改变");
+                    return true;
+                }
+                if (auto* P = Parts[Skin ? *Owner : 0].Get())
+                {
+                    if (!P->Indices.Contains(V[0]) || !P->Indices.Contains(V[1]) || !P->Indices.Contains(V[2]))
+                    {
+                        Error = TEXT("网格拓扑在读取过程中已改变");
+                        return true;
+                    }
+                    P->Face(T, Attributes, *M);
+                }
+            }
+            if (Cursor == FaceSpan)
+                Pass = EPass::Finish;
+            return false;
         }
+        for (auto& P : Parts)
+            if (P)
+            {
+                auto Item = P->Finish(Vehicle);
+                Item->SetStringField(TEXT("asset"), Package);
+                Out.Add(JV(Item));
+            }
+        return true;
     }
-    Progress.EnterProgressFrame(1.f, LOCTEXT("ReadCollision", "读取车身碰撞"));
-    if (auto *Physics = Cast<UPhysicsAsset>(FindAsset(V.Physics())))
+};
+
+class FVehicleReadJob final : public IWyVehicleReadJob
+{
+    FVehicle Vehicle;
+    FWyAssetReadScope Scope;
+    TSharedPtr<FJsonObject> Result;
+    JArray Items;
+    enum class EKind
     {
-        auto Out = ReadPhysics(Physics, V);
-        if (Out)
-            Items.Add(JV(Out));
+        Skeleton,
+        SkeletalMesh,
+        StaticMesh,
+        Physics
+    };
+    struct FAssetWork
+    {
+        EKind Kind;
+        FString Package;
+        FString Part;
+    };
+    TArray<FAssetWork> Queue;
+    int32 AssetIndex = 0, LodIndex = 0;
+    TWeakObjectPtr<UObject> ActiveMesh;
+    FSoftObjectPath ActivePath;
+    bool AssetStarted = false;
+    TUniquePtr<FLodRead> Reader;
+    FPhysicsRead Hulls;
+    FScopedSlowTask* Progress = nullptr;
+    int32 ReportedAsset = INDEX_NONE;
+    double LastProgressTick = 0.;
+
+    void NextAsset()
+    {
+        ++AssetIndex;
+        LodIndex = 0;
+        ActiveMesh.Reset();
+        AssetStarted = false;
+        Reader.Reset();
     }
-    auto Result = MakeShared<FJsonObject>();
-    Result->SetBoolField(TEXT("ok"), true);
-    Result->SetArrayField(TEXT("items"), Items);
-    Result->SetBoolField(TEXT("empty"), Items.IsEmpty());
-    JArray BlueprintPaths;
-    for (bool Animation : {false, true})
-        BlueprintPaths.Add(MakeShared<FJsonValueString>(TEXT("Content") + V.Blueprint(Animation).RightChop(5) + TEXT(".uasset")));
-    Result->SetArrayField(TEXT("blueprintPaths"), BlueprintPaths);
-    Progress.EnterProgressFrame(0.f);
-    return Result;
-}
+    bool WantsLod(int32 Index, const FString& Part) const
+    {
+        if (Scope.Lod.IsSet() && Scope.Lod.GetValue() != Index)
+            return false;
+        if (Scope.ItemIds.IsEmpty())
+            return true;
+        for (const FString& Id : Scope.ItemIds)
+        {
+            int32 L;
+            FString Name;
+            if (SplitMeshId(Id, L, Name) && L == Index &&
+                (Part.IsEmpty() ? !IsVehicleMeshPart(Name, false) : Name == Part))
+                return true;
+        }
+        return false;
+    }
+    void CollectAssets()
+    {
+        const bool All = Scope.ItemIds.IsEmpty() && (Scope.bFullVehicle || !Scope.Package.IsEmpty());
+        bool WantRoot = All || Scope.ItemIds.Contains(TEXT("Root"));
+        bool WantSkin = All, WantPhysics = All || Scope.ItemIds.Contains(TEXT("BodyCollider"));
+        TSet<FString> StaticParts;
+        for (const FString& Id : Scope.ItemIds)
+        {
+            if (WyIsHullId(Id))
+            {
+                WantPhysics = true;
+                Hulls.Select(Id, Scope.ItemIds.Contains(TEXT("BodyCollider")));
+                continue;
+            }
+            int32 L;
+            FString Part;
+            if (!SplitMeshId(Id, L, Part))
+                continue;
+            if (IsVehicleMeshPart(Part, false))
+                StaticParts.Add(Part);
+            else
+                WantSkin = true;
+        }
+        auto PackageIs = [&](const FString& Name) { return Scope.Package.IsEmpty() || Scope.Package == Name; };
+        WantRoot &= Scope.Package.IsEmpty() || FPaths::GetPath(Scope.Package) == Vehicle.Base / TEXT("Skeleton");
+        WantPhysics &= PackageIs(Vehicle.Physics());
+        if (WantRoot || WantPhysics)
+            Vehicle.SkeletonPath = ResolveSkeletonPath(Vehicle);
+        if (WantRoot && PackageIs(Vehicle.SkeletonPath))
+            Queue.Add({EKind::Skeleton, Vehicle.SkeletonPath, {}});
+        if (WantSkin && PackageIs(Vehicle.Skeletal()))
+            Queue.Add({EKind::SkeletalMesh, Vehicle.Skeletal(), {}});
+        if (All)
+        {
+            if (Scope.Package.IsEmpty())
+            {
+                TArray<FAssetData> Assets;
+                FAssetRegistryModule::GetRegistry().GetAssetsByPath(FName(*(Vehicle.Base / TEXT("StaticMesh"))), Assets,
+                                                                    false);
+                for (const FAssetData& Asset : Assets)
+                {
+                    auto Part = WyStaticMeshPartName(Asset.AssetName.ToString());
+                    if (IsVehicleMeshPart(Part, false))
+                        StaticParts.Add(MoveTemp(Part));
+                }
+            }
+            else if (FPaths::GetPath(Scope.Package) == Vehicle.Base / TEXT("StaticMesh"))
+            {
+                auto Part = WyStaticMeshPartName(FPackageName::GetLongPackageAssetName(Scope.Package));
+                if (IsVehicleMeshPart(Part, false))
+                    StaticParts.Add(MoveTemp(Part));
+            }
+        }
+        auto Ordered = StaticParts.Array();
+        Ordered.Sort();
+        for (const FString& Part : Ordered)
+            if (PackageIs(Vehicle.StaticMesh(Part)) || PackageIs(Vehicle.Base / TEXT("StaticMesh") / Part))
+                Queue.Add({EKind::StaticMesh, Vehicle.StaticMesh(Part), Part});
+        if (WantPhysics && PackageIs(Vehicle.Physics()))
+            Queue.Add({EKind::Physics, Vehicle.Physics(), {}});
+    }
+    void Finish()
+    {
+        Result = MakeShared<FJsonObject>();
+        Result->SetBoolField(TEXT("ok"), true);
+        Result->SetBoolField(TEXT("empty"), Items.IsEmpty());
+        Result->SetArrayField(TEXT("items"), MoveTemp(Items));
+        JArray Paths;
+        for (bool Animation : {false, true})
+            Paths.Add(MakeShared<FJsonValueString>(TEXT("Content") + Vehicle.Blueprint(Animation).RightChop(5) +
+                                                   TEXT(".uasset")));
+        Result->SetArrayField(TEXT("blueprintPaths"), MoveTemp(Paths));
+    }
+
+  public:
+    FVehicleReadJob(const JObject& Request, const FWyAssetReadScope& InScope) : Scope(InScope)
+    {
+        if (!Request || !WyAssets::Vehicle(Request, Vehicle))
+            Result = Error(TEXT("Invalid vehicle type/name/variant"));
+        else
+            CollectAssets();
+    }
+    int32 AssetCount() const
+    {
+        return Queue.Num();
+    }
+    void ReportTo(FScopedSlowTask& InProgress)
+    {
+        Progress = &InProgress;
+    }
+    bool Step(double Deadline) override
+    {
+        check(IsInGameThread());
+        bool CheckGeneration = Reader.IsValid();
+        auto Interrupted = [&](const FString& Why) {
+            Result = Error(Why);
+            Result->SetBoolField(TEXT("retry"), true);
+        };
+        while (!Result && FPlatformTime::Seconds() < Deadline)
+        {
+            if (AssetIndex >= Queue.Num())
+            {
+                Finish();
+                break;
+            }
+            const auto& Work = Queue[AssetIndex];
+            if (Progress)
+            {
+                if (ReportedAsset != AssetIndex)
+                {
+                    ReportedAsset = AssetIndex;
+                    Progress->EnterProgressFrame(
+                        1.f, FText::Format(LOCTEXT("ReadAsset", "读取 {0}"),
+                                           FText::FromString(FPackageName::GetLongPackageAssetName(Work.Package))));
+                }
+                const double Now = FPlatformTime::Seconds();
+                if (Now - LastProgressTick > 0.1)
+                {
+                    Progress->TickProgress();
+                    LastProgressTick = Now;
+                }
+            }
+            if (Work.Kind == EKind::Skeleton)
+            {
+                if (auto* S = Cast<USkeleton>(FindAsset(Work.Package)))
+                {
+                    auto O = Item(TEXT("skeleton"), TEXT("Root"), 0, ReadBones(S->GetReferenceSkeleton()));
+                    O->SetStringField(TEXT("asset"), Work.Package);
+                    Items.Add(JV(O));
+                }
+                NextAsset();
+                continue;
+            }
+            if (Work.Kind == EKind::Physics)
+            {
+                auto* Phys = Cast<UPhysicsAsset>(FindAsset(Work.Package));
+                if (!Phys || Hulls.Step(Phys, Vehicle, Items))
+                    NextAsset();
+                continue;
+            }
+            if (!AssetStarted)
+            {
+                if (Work.Kind == EKind::StaticMesh)
+                {
+                    const auto Match = MatchStaticMesh(Vehicle, Work.Part, Deadline == DBL_MAX);
+                    if (Match.bCompiling)
+                        return false;
+                    if (Match.ConflictLods)
+                    {
+                        for (int32 L = 0; L < Match.ConflictLods; ++L)
+                            if (WantsLod(L, Work.Part))
+                            {
+                                const auto Name = FString::Printf(TEXT("LOD%d_%s"), L, *Work.Part);
+                                auto O = Unmatched(TEXT("staticMesh"), Name, L, StaticMeshConflict(Work.Part));
+                                O->SetBoolField(TEXT("assetConflict"), true);
+                                Items.Add(JV(O));
+                            }
+                        NextAsset();
+                        continue;
+                    }
+                    ActiveMesh = Match.Mesh;
+                }
+                else
+                    ActiveMesh = Cast<USkeletalMesh>(FindAsset(Work.Package));
+                if (!ActiveMesh.IsValid())
+                {
+                    NextAsset();
+                    continue;
+                }
+                ActivePath = FSoftObjectPath(ActiveMesh.Get());
+                AssetStarted = true;
+            }
+            auto* Obj = ActiveMesh.Get();
+            auto* Skin = Cast<USkeletalMesh>(Obj);
+            auto* Static = Cast<UStaticMesh>(Obj);
+            if ((!Skin && !Static) || (CheckGeneration && ActivePath.ResolveObject() != Obj))
+            {
+                Interrupted(TEXT("网格在读取过程中已被替换或移除"));
+                break;
+            }
+            if (Skin ? Skin->IsCompiling() : Static->IsCompiling())
+            {
+                if (Deadline < DBL_MAX)
+                    return false;
+                if (Skin)
+                {
+                    TArray<USkinnedAsset*> Wait = {Skin};
+                    FSkinnedAssetCompilingManager::Get().FinishCompilation(Wait);
+                }
+                else
+                {
+                    TArray<UStaticMesh*> Wait = {Static};
+                    FStaticMeshCompilingManager::Get().FinishCompilation(Wait);
+                }
+            }
+            const int32 Count = Skin ? Skin->GetNumSourceModels() : Static->GetNumSourceModels();
+            if (CheckGeneration)
+            {
+                CheckGeneration = false;
+                if (!Reader->CanResume(Skin, Static, Count))
+                {
+                    Interrupted(TEXT("网格 LOD 在读取过程中已被重新提交或移除"));
+                    break;
+                }
+            }
+            if (LodIndex >= Count)
+            {
+                NextAsset();
+                continue;
+            }
+            if (!Reader)
+            {
+                if (!WantsLod(LodIndex, Work.Part))
+                {
+                    ++LodIndex;
+                    continue;
+                }
+                Reader = MakeUnique<FLodRead>(LodIndex, Work.Part, Obj->GetOutermost()->GetName());
+            }
+            FString Why;
+            if (Reader->Step(Obj, Vehicle, Scope, Items, Why))
+            {
+                if (!Why.IsEmpty())
+                {
+                    Interrupted(Why);
+                    break;
+                }
+                Reader.Reset();
+                ++LodIndex;
+            }
+        }
+        return Result.IsValid();
+    }
+    TSharedPtr<FJsonObject> GetResult() const override
+    {
+        return Result;
+    }
+};
 
 struct FMeshState
 {
@@ -1600,6 +2191,7 @@ struct FPlan
     TMap<int32, FName> PendingMaterials;
     TSet<int32> BakedSectionLods;
     FKAggregateGeom Shapes;
+    bool bPartialPhysicsInitialized = false;
     bool New = false;
 };
 template<typename MaterialType>
@@ -1842,6 +2434,46 @@ bool ConvexShapes(const JObject &Data, const FReferenceSkeleton &Ref, FKAggregat
     }
     return true;
 }
+
+// Preserve PhAT-only flags and the existing element-space pivot when replacing
+// geometry. The wire mesh has already been converted into Body bone space.
+bool PatchConvex(FKAggregateGeom& Shapes, FKConvexElem& Replacement, FString& Why)
+{
+    FKConvexElem* Existing = Shapes.ConvexElems.FindByPredicate([&](const FKConvexElem& E) {
+        return E.GetName() == Replacement.GetName();
+    });
+    if (!Existing)
+    {
+        if (Shapes.ConvexElems.Num() >= 512)
+        {
+            Why = TEXT("Body 碰撞凸包已达到 512 个上限。");
+            return false;
+        }
+        Shapes.ConvexElems.Add(Replacement);
+        return true;
+    }
+    if (!Existing->GetName().ToString().Equals(Replacement.GetName().ToString(), ESearchCase::CaseSensitive))
+    {
+        Why = TEXT("目标凸包已有仅大小写不同的名称，请先统一两端命名。");
+        return false;
+    }
+    const FTransform Pivot = Existing->GetTransform();
+    if (Pivot.GetScale3D().GetAbsMin() <= UE_SMALL_NUMBER)
+    {
+        Why = TEXT("目标凸包缩放为零，无法保留其局部坐标。");
+        return false;
+    }
+    for (FVector& P : Replacement.VertexData)
+        P = Pivot.InverseTransformPosition(P);
+    if (Pivot.GetDeterminant() < 0)
+        for (int32 I = 0; I < Replacement.IndexData.Num(); I += 3)
+            Swap(Replacement.IndexData[I + 1], Replacement.IndexData[I + 2]);
+    Existing->VertexData = MoveTemp(Replacement.VertexData);
+    Existing->IndexData = MoveTemp(Replacement.IndexData);
+    Existing->ElemBox = FBox(Existing->VertexData);
+    Existing->ResetChaosConvexMesh();
+    return true;
+}
 bool RemapSkin(FMeshState &State, const FReferenceSkeleton &NewRef, FString &Why)
 {
     bool Same = State.Ref.GetRawBoneNum() == NewRef.GetRawBoneNum();
@@ -1947,7 +2579,7 @@ JObject Write(const JObject &R, const FVehicle &V)
         if (Unmapped)
             return Error(TEXT("Unmatched items cannot be overwritten"));
         Input.Add(*O);
-        NeedsRef |= Kind == TEXT("skeletalPart") || Kind == TEXT("physics");
+        NeedsRef |= Kind == TEXT("skeletalPart") || Kind == TEXT("physics") || Kind == TEXT("physicsHull");
         if (Kind == TEXT("skeleton"))
         {
             const JObject *D = nullptr;
@@ -1982,7 +2614,7 @@ JObject Write(const JObject &R, const FVehicle &V)
         P.Mesh.Dirty = true;
         return P;
     };
-    Input.Sort(
+    Input.StableSort(
         [](const JObject &A, const JObject &B)
         {
             double L = 0, R = 0;
@@ -2003,24 +2635,53 @@ JObject Write(const JObject &R, const FVehicle &V)
             return Error(TEXT("Item data missing"));
         if (Kind == TEXT("skeleton"))
             continue;
-        if (Kind == TEXT("physics"))
+        const bool bHull = Kind == TEXT("physicsHull");
+        if (bHull || Kind == TEXT("physics"))
         {
-            if (Id != TEXT("BodyCollider") || !HaveRef)
+            if (!HaveRef || (!bHull && Id != TEXT("BodyCollider")))
                 return Error(TEXT("BodyCollider requires the target skeleton or request.skeleton"));
-            auto &P = GetPlan(V.Physics(), Kind);
+            auto &P = GetPlan(V.Physics(), TEXT("physics"));
             if (P.Object && !Cast<UPhysicsAsset>(P.Object))
                 return Error(TEXT("PhysicsAsset path is occupied by another class"));
+            USkeletalBodySetup* ExistingBody = nullptr;
             if (P.Object)
             {
-                int32 Index = Cast<UPhysicsAsset>(P.Object)->FindBodyIndex(TEXT("Body"));
-                if (Index >= 0)
-                {
-                    auto *B = Cast<UPhysicsAsset>(P.Object)->SkeletalBodySetups[Index].Get();
-                    if (B && B->AggGeom.GetElementCount() != B->AggGeom.ConvexElems.Num())
-                        return Error(TEXT("Existing non-convex Body shapes require explicit mapping/conversion"));
-                }
+                auto* Asset = CastChecked<UPhysicsAsset>(P.Object);
+                const int32 Index = Asset->FindBodyIndex(TEXT("Body"));
+                if (Asset->SkeletalBodySetups.IsValidIndex(Index))
+                    ExistingBody = Asset->SkeletalBodySetups[Index].Get();
+                if (ExistingBody && ExistingBody->AggGeom.GetElementCount() != ExistingBody->AggGeom.ConvexElems.Num())
+                    return Error(TEXT("Existing non-convex Body shapes require explicit mapping/conversion"));
             }
-            if (!ConvexShapes(*Data, Ref, P.Shapes, Why))
+            if (bHull)
+            {
+                FString ShapeName;
+                if (Ids.Contains(TEXT("BodyCollider")) || Name.IsEmpty() || Name.Len() >= NAME_SIZE ||
+                    FName(*Name).IsNone() || !Id.Equals(WyHullPrefix + Name, ESearchCase::CaseSensitive) ||
+                    !(*Data)->TryGetStringField(TEXT("name"), ShapeName) || !ShapeName.Equals(Name, ESearchCase::CaseSensitive))
+                    return Error(TEXT("凸包名称无效，或同时选择了碰撞组和子项。"));
+                if (!P.bPartialPhysicsInitialized)
+                {
+                    if (ExistingBody)
+                    {
+                        TSet<FName> Seen;
+                        for (const FKConvexElem& Elem : ExistingBody->AggGeom.ConvexElems)
+                        {
+                            if (Elem.GetName().IsNone() || Seen.Contains(Elem.GetName()))
+                                return Error(TEXT("Body 中有未命名或重名的凸包，无法按名称定位单项。"));
+                            Seen.Add(Elem.GetName());
+                        }
+                        P.Shapes = ExistingBody->AggGeom;
+                    }
+                    P.bPartialPhysicsInitialized = true;
+                }
+                auto Single = MakeShared<FJsonObject>();
+                Single->SetArrayField(TEXT("shapes"), {JV(*Data)});
+                FKAggregateGeom Prepared;
+                if (!ConvexShapes(Single, Ref, Prepared, Why) || !PatchConvex(P.Shapes, Prepared.ConvexElems[0], Why))
+                    return Error(Why);
+            }
+            else if (!ConvexShapes(*Data, Ref, P.Shapes, Why))
                 return Error(Why);
             continue;
         }
@@ -2309,10 +2970,134 @@ JObject Write(const JObject &R, const FVehicle &V)
     }
     auto Result = MakeShared<FJsonObject>();
     Result->SetBoolField(TEXT("ok"), true);
+    JArray TouchedPackages;
+    for (const FPlan& Plan : Plans)
+        TouchedPackages.Add(MakeShared<FJsonValueString>(Plan.Path));
+    if (WriteSkeleton)
+        TouchedPackages.Add(MakeShared<FJsonValueString>(V.SkeletonPath));
+    Result->SetArrayField(TEXT("touchedPackages"), MoveTemp(TouchedPackages));
     Progress.EnterProgressFrame(0.f);
     return Result;
 }
 } // namespace WyAssets
+
+bool WyVehicleLodStamps(UObject* LoadedAsset, TArray<FString>& OrderedLodIds, FString& SharedSignature)
+{
+    check(IsInGameThread());
+    OrderedLodIds.Reset();
+    SharedSignature.Reset();
+    auto* Skin = Cast<USkeletalMesh>(LoadedAsset);
+    auto* Static = Cast<UStaticMesh>(LoadedAsset);
+    if ((!Skin && !Static) || (Skin ? Skin->IsCompiling() : Static->IsCompiling()))
+        return false;
+    FBufferArchive Common;
+    auto String = [&Common](FString Value) { Common << Value; };
+    String(LoadedAsset->GetPathName());
+    String(WySlotScopesText(LoadedAsset));
+    auto AddSlots = [&](const auto& Slots) {
+        int32 Count = Slots.Num();
+        Common << Count;
+        for (const auto& S : Slots)
+        {
+            String(S.MaterialSlotName.ToString());
+            String(S.ImportedMaterialSlotName.ToString());
+            String(GetPathNameSafe(S.MaterialInterface));
+        }
+    };
+    if (Skin)
+    {
+        AddSlots(Skin->GetMaterials());
+        String(GetPathNameSafe(Skin->GetSkeleton()));
+        String(GetPathNameSafe(Skin->GetPhysicsAsset()));
+        const auto& Ref = Skin->GetRefSkeleton();
+        for (int32 B = 0; B < Ref.GetRawBoneNum(); ++B)
+        {
+            String(Ref.GetBoneName(B).ToString());
+            int32 Parent = Ref.GetParentIndex(B);
+            auto Transform = Ref.GetRawRefBonePose()[B];
+            Common << Parent << Transform;
+        }
+    }
+    else
+        AddSlots(Static->GetStaticMaterials());
+    const int32 Count = Skin ? Skin->GetNumSourceModels() : Static->GetNumSourceModels();
+    TArray<FString> Ids;
+    for (int32 L = 0; L < Count; ++L)
+    {
+        const auto* Bulk = Skin ? Skin->GetSourceModel(L).GetMeshDescriptionBulkData()
+                                : Static->GetSourceModel(L).GetMeshDescriptionBulkData();
+        // This ID is built from the stored source GUID and serialization versions.
+        // It does not load, copy, serialize or traverse a MeshDescription.
+        if (!Bulk || Bulk->IsEmpty())
+            return false;
+        auto Id = Bulk->GetUnversionedIdString();
+        FBufferArchive Source;
+        Source << Id;
+        if (Skin)
+        {
+            const auto* Info = Skin->GetLODInfo(L);
+            const auto* Model = Skin->GetImportedModel();
+            if (!Info || !Model || !Model->LODModels.IsValidIndex(L))
+                return false;
+            for (int32 Slot : Info->LODMaterialMap)
+                Source << Slot;
+            const auto& Sections = Model->LODModels[L].Sections;
+            TMap<int32, int32> Seen;
+            for (int32 I = 0; I < Sections.Num(); ++I)
+            {
+                const auto& Section = Sections[I];
+                int32 Slot = Section.MaterialIndex;
+                uint32 Index = Section.BaseIndex, Faces = Section.NumTriangles;
+                Source << Slot << Index << Faces;
+                const int32 Target =
+                    Info->LODMaterialMap.IsValidIndex(I) && Skin->GetMaterials().IsValidIndex(Info->LODMaterialMap[I])
+                        ? Info->LODMaterialMap[I]
+                        : Slot;
+                // Different overrides on chunks of the same material depend on the
+                // render/import vertex map. A cheap stamp cannot prove equivalence.
+                if (const int32* Other = Seen.Find(Slot); Other && *Other != Target)
+                    return false;
+                Seen.Add(Slot, Target);
+            }
+        }
+        else
+        {
+            const auto& Map = Static->GetSectionInfoMap();
+            // Map keys can be sparse after manual section edits.
+            TArray<uint32> Keys;
+            for (const auto& Pair : Map.Map)
+                if ((Pair.Key >> 16) == uint32(L))
+                    Keys.Add(Pair.Key);
+            Keys.Sort();
+            for (uint32 Key : Keys)
+            {
+                int32 Mat = Map.Map.FindChecked(Key).MaterialIndex;
+                Source << Key << Mat;
+            }
+        }
+        Ids.Add(FMD5::HashBytes(Source.GetData(), Source.Num()));
+    }
+    SharedSignature = FMD5::HashBytes(Common.GetData(), Common.Num());
+    OrderedLodIds = MoveTemp(Ids);
+    return true;
+}
+
+TUniquePtr<IWyVehicleReadJob> WyBeginVehicleRead(const TSharedPtr<FJsonObject>& Request, const FWyAssetReadScope& Scope)
+{
+    check(IsInGameThread());
+    return MakeUnique<WyAssets::FVehicleReadJob>(Request, Scope);
+}
+
+TSharedPtr<FJsonObject> WyReadVehicleItems(const TSharedPtr<FJsonObject>& Request, const FWyAssetReadScope& Scope)
+{
+    check(IsInGameThread());
+    WyAssets::FVehicleReadJob Read(Request, Scope);
+    FScopedSlowTask Progress(FMath::Max(1, Read.AssetCount()), LOCTEXT("ReadAssets", "读取车辆资源"));
+    Progress.Visibility = ESlowTaskVisibility::ForceVisible;
+    Read.ReportTo(Progress);
+    Read.Step(DBL_MAX);
+    return Read.GetResult();
+}
 
 TSharedPtr<FJsonObject> WyHandleAssets(const TSharedPtr<FJsonObject> &Request)
 {
@@ -2326,9 +3111,13 @@ TSharedPtr<FJsonObject> WyHandleAssets(const TSharedPtr<FJsonObject> &Request)
     WyAssets::FVehicle Vehicle;
     if (!WyAssets::Vehicle(Request, Vehicle))
         return WyAssets::Error(TEXT("Invalid vehicle type/name/variant"));
-    Vehicle.SkeletonPath = WyAssets::ResolveSkeletonPath(Vehicle);
     if (Op == TEXT("read"))
-        return WyAssets::Read(Vehicle);
+    {
+        FWyAssetReadScope Full;
+        Full.bFullVehicle = true;
+        return WyReadVehicleItems(Request, Full);
+    }
+    Vehicle.SkeletonPath = WyAssets::ResolveSkeletonPath(Vehicle);
     if (Op == TEXT("write"))
         return WyAssets::Write(Request, Vehicle);
     return WyAssets::Error(TEXT("Unknown asset operation"));
