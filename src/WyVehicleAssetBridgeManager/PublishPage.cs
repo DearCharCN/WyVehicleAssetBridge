@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
@@ -12,7 +12,7 @@ namespace WyVehicleAssetBridge.Setup
 {
     internal sealed partial class SetupForm
     {
-        private readonly Label ueDestination = new Label(), maxDestination = new Label(), publishStatus = new Label();
+        private readonly Label ueDestination = new UiLayout.SingleLinePathLabel(), maxDestination = new UiLayout.SingleLinePathLabel(), publishStatus = new Label();
         private readonly Label ueVersion = new Label(), maxVersion = new Label();
         private readonly Label ueMismatch = new Label(), maxMismatch = new Label();
         private readonly TextBox publishLog = new TextBox();
@@ -31,12 +31,13 @@ namespace WyVehicleAssetBridge.Setup
         private void InstallNavigation(Control environmentPage)
         {
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 136));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 124));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            var rail = new FlowLayoutPanel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(235, 240, 241),
-                Padding = new Padding(8, 18, 8, 8), Margin = Padding.Empty, FlowDirection = FlowDirection.TopDown, WrapContents = false };
-            var pages = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            var rail = new FlowLayoutPanel { Name = "MainNavigation", Dock = DockStyle.Fill,
+                BackColor = Color.FromArgb(235, 240, 241), FlowDirection = FlowDirection.TopDown,
+                Padding = new Padding(8, 14, 8, 8), Margin = Padding.Empty, WrapContents = false };
+            var pages = new Panel { Name = "MainContent", Dock = DockStyle.Fill, Margin = Padding.Empty };
             Controls.Add(layout);
             layout.Controls.Add(rail, 0, 0);
             layout.Controls.Add(pages, 1, 0);
@@ -71,8 +72,9 @@ namespace WyVehicleAssetBridge.Setup
         private static RadioButton Nav(string name, string text)
         {
             var nav = new RadioButton { Name = name, Text = text, Appearance = Appearance.Button, AccessibleRole = AccessibleRole.PageTab,
-                AutoSize = false, TextAlign = ContentAlignment.MiddleLeft, Size = new Size(114, 42), Padding = new Padding(9, 0, 0, 0),
-                FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(235, 240, 241), ForeColor = Ink, Cursor = Cursors.Hand };
+                AutoSize = false, TextAlign = ContentAlignment.MiddleLeft, Size = new Size(108, 38), Padding = new Padding(9, 6, 6, 6),
+                Margin = new Padding(0, 0, 0, 4), FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(235, 240, 241), ForeColor = Ink, Cursor = Cursors.Hand };
             nav.FlatAppearance.BorderSize = 0;
             nav.FlatAppearance.CheckedBackColor = Color.White;
             nav.CheckedChanged += delegate { nav.ForeColor = nav.Checked ? Good : Ink; };
@@ -81,84 +83,106 @@ namespace WyVehicleAssetBridge.Setup
 
         private Control CreatePublishPage()
         {
-            var page = new TableLayoutPanel { Name = "PublishPage", Dock = DockStyle.Fill, Padding = new Padding(24, 12, 24, 14),
-                ColumnCount = 1, RowCount = 7 };
+            var page = new TableLayoutPanel {
+                Name = "PublishContent", Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 7,
+                Padding = new Padding(12, 8, 12, 8), Margin = Padding.Empty
+            };
             page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            Add(page, Title("发布插件", 17), 0, 50);
-            Add(page, PublishRow("Unreal Engine 5", ueDestination, ueVersion, ueMismatch, publishUE, "UE"), 1, 94);
-            Add(page, PublishRow("3ds Max 2025", maxDestination, maxVersion, maxMismatch, publishMax, "Max"), 2, 94);
-            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight,
-                WrapContents = false, Padding = new Padding(0, 6, 0, 0), Margin = Padding.Empty };
+            page.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            page.RowStyles.Add(new RowStyle(SizeType.Absolute, 84));
+            page.RowStyles.Add(new RowStyle(SizeType.Absolute, 84));
+            page.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            page.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
+            page.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            page.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+            page.Controls.Add(Title("发布插件", 15), 0, 0);
+            page.Controls.Add(PublishRow("Unreal Engine 5", ueDestination, ueVersion, ueMismatch, publishUE, "UE"), 0, 1);
+            page.Controls.Add(PublishRow("3ds Max 2025", maxDestination, maxVersion, maxMismatch, publishMax, "Max"), 0, 2);
+            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false,
+                Padding = new Padding(0, 4, 0, 0), Margin = Padding.Empty };
             StyleButton(publishAll, "全部发布", false);
             publishAll.Name = "PublishAll";
             publishAll.Margin = new Padding(0, 0, 10, 0);
             publishAll.Click += async delegate { await PublishAsync("Both"); };
             StyleButton(publishChanged, "增量发布", true);
             publishChanged.Name = "PublishChanged";
-            publishChanged.Width = 114;
             publishChanged.Margin = Padding.Empty;
             publishChanged.Visible = false;
             publishChanged.Click += async delegate { await PublishAsync("Changed"); };
             actions.Controls.Add(publishAll);
             actions.Controls.Add(publishChanged);
-            Add(page, actions, 3, 54);
-            Add(page, Title("发布日志", 11), 4, 32);
+            page.Controls.Add(actions, 0, 3);
+            page.Controls.Add(Title("发布日志", 10), 0, 4);
             publishLog.Name = "PublishLog";
             publishLog.Dock = DockStyle.Fill;
+            publishLog.Margin = Padding.Empty;
             publishLog.Multiline = true;
             publishLog.ReadOnly = true;
             publishLog.ScrollBars = ScrollBars.Both;
             publishLog.WordWrap = false;
             publishLog.BackColor = Color.FromArgb(246, 248, 249);
             publishLog.BorderStyle = BorderStyle.FixedSingle;
-            page.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             page.Controls.Add(publishLog, 0, 5);
             publishStatus.Name = "PublishStatus";
-            publishStatus.AutoEllipsis = true;
             publishStatus.Dock = DockStyle.Fill;
             publishStatus.TextAlign = ContentAlignment.MiddleLeft;
-            Add(page, publishStatus, 6, 40);
-            return page;
+            publishStatus.UseMnemonic = false;
+            publishStatus.Margin = new Padding(0, 4, 0, 0);
+            page.Controls.Add(publishStatus, 0, 6);
+            var viewport = new Panel { Name = "PublishPage", Dock = DockStyle.Fill, Margin = Padding.Empty };
+            viewport.Controls.Add(page);
+            return viewport;
         }
 
         private Control PublishRow(string title, Label destination, Label version, Label mismatch, Button button, string target)
         {
-            var row = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 3,
-                Padding = new Padding(10, 4, 7, 4), BackColor = Color.FromArgb(245, 247, 248), Margin = new Padding(0, 3, 0, 3) };
+            var row = new TableLayoutPanel {
+                Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 3,
+                Padding = new Padding(8, 4, 8, 4), BackColor = Color.FromArgb(245, 247, 248),
+                Margin = new Padding(0, 2, 0, 2)
+            };
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 176));
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 122));
-            row.RowStyles.Add(new RowStyle(SizeType.Percent, 34));
-            row.RowStyles.Add(new RowStyle(SizeType.Percent, 33));
-            row.RowStyles.Add(new RowStyle(SizeType.Percent, 33));
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            row.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
+            row.RowStyles.Add(new RowStyle(SizeType.Percent, 30));
+            row.RowStyles.Add(new RowStyle(SizeType.Percent, 30));
             row.Controls.Add(Title(title, 10), 0, 0);
-            destination.Dock = DockStyle.Fill;
-            destination.AutoEllipsis = true;
-            destination.ForeColor = Muted;
-            destination.TextAlign = ContentAlignment.MiddleLeft;
-            destination.Text = "正在读取发布目录…";
-            row.Controls.Add(destination, 0, 1);
-            version.Name = "PublishVersion" + target;
-            version.Dock = DockStyle.Fill;
-            version.AutoEllipsis = true;
-            version.TextAlign = ContentAlignment.MiddleLeft;
-            version.ForeColor = Muted;
-            version.Text = "已安装版本：正在读取…";
-            row.Controls.Add(version, 0, 2);
             mismatch.Name = "PublishMismatch" + target;
-            mismatch.Dock = DockStyle.Fill;
-            mismatch.TextAlign = ContentAlignment.MiddleRight;
             mismatch.ForeColor = Good;
+            mismatch.AutoSize = true;
+            mismatch.TextAlign = ContentAlignment.MiddleRight;
+            mismatch.Dock = DockStyle.Fill;
             mismatch.Visible = false;
+            mismatch.Margin = new Padding(8, 0, 8, 0);
             row.Controls.Add(mismatch, 1, 0);
-            row.SetRowSpan(mismatch, 3);
             StyleButton(button, "发布 " + target + " 插件", false);
-            button.Width = 114;
             button.Name = "Publish" + target;
-            button.Anchor = AnchorStyles.None;
+            button.Anchor = AnchorStyles.Right;
             button.Click += async delegate { await PublishAsync(target); };
             row.Controls.Add(button, 2, 0);
             row.SetRowSpan(button, 3);
+            destination.Name = "PublishDestination" + target;
+            destination.ForeColor = Muted;
+            destination.Text = "正在读取发布目录…";
+            destination.Margin = Padding.Empty;
+            destination.Dock = DockStyle.Fill;
+            destination.AutoEllipsis = true;
+            destination.UseMnemonic = false;
+            destination.TextAlign = ContentAlignment.MiddleLeft;
+            row.Controls.Add(destination, 0, 1);
+            row.SetColumnSpan(destination, 2);
+            version.Name = "PublishVersion" + target;
+            version.ForeColor = Muted;
+            version.Text = "已安装版本：正在读取…";
+            version.Margin = Padding.Empty;
+            version.Dock = DockStyle.Fill;
+            version.UseMnemonic = false;
+            version.TextAlign = ContentAlignment.MiddleLeft;
+            version.Cursor = Cursors.Hand;
+            version.Click += delegate { ShowDetail("已安装版本", tips.GetToolTip(version)); };
+            row.Controls.Add(version, 0, 2);
+            row.SetColumnSpan(version, 2);
             return row;
         }
 
@@ -174,7 +198,7 @@ namespace WyVehicleAssetBridge.Setup
 
         private void UpdatePublishButtons()
         {
-            bool enabled = !busy && File.Exists(LocalConfig.FileName(root));
+            bool enabled = !busy && !checking && activeInstallCount == 0 && File.Exists(LocalConfig.FileName(root));
             publishUE.Enabled = publishMax.Enabled = publishAll.Enabled = enabled;
             publishChanged.Enabled = enabled && (ueVersionMismatch || maxVersionMismatch);
             publishChanged.Visible = ueVersionMismatch || maxVersionMismatch;
@@ -204,7 +228,7 @@ namespace WyVehicleAssetBridge.Setup
 
         private async Task RefreshPublishVersionsIfReady()
         {
-            if (!publishPageSelected || busy || publishing || publishVersionRefreshRunning) return;
+            if (!publishPageSelected || busy || checking || activeInstallCount > 0 || publishing || publishVersionRefreshRunning) return;
             long request;
             lock (publishVersionGate)
             {
@@ -226,7 +250,7 @@ namespace WyVehicleAssetBridge.Setup
                 {
                     if (publishVersionDisposed || !snapshot.Accepted || request != publishVersionRequest) return;
                 }
-                if (!publishPageSelected || busy || publishing || snapshot.CoverageChanged)
+                if (!publishPageSelected || busy || checking || activeInstallCount > 0 || publishing || snapshot.CoverageChanged)
                 {
                     // New watcher coverage gets one confirmation read: a file may
                     // have changed between the first inspection and watcher setup.
@@ -244,7 +268,7 @@ namespace WyVehicleAssetBridge.Setup
                 {
                     if (publishVersionDisposed || request != publishVersionRequest) return;
                 }
-                var failed = new PluginVersionInfo { Description = "读取版本失败：" + error.Message };
+                var failed = new PluginVersionInfo { Failed = true, Description = "读取版本失败：" + error.Message };
                 RenderPublishVersion(failed, ueDestination, ueVersion, ueMismatch, out ueVersionMismatch);
                 RenderPublishVersion(failed, maxDestination, maxVersion, maxMismatch, out maxVersionMismatch);
                 lock (publishVersionGate) { publishVersionApplied = request; }
@@ -259,10 +283,12 @@ namespace WyVehicleAssetBridge.Setup
             tips.SetToolTip(destination, String.IsNullOrEmpty(info.Destination) ? info.Description : info.Destination);
             bool installedKnown = !String.IsNullOrEmpty(info.Installed);
             bool comparisonFailed = installedKnown && info.Failed;
-            version.Text = "已安装版本：" + (installedKnown ? info.Installed.Substring(0, 12) :
-                (String.IsNullOrWhiteSpace(info.Description) ? "版本未知" : info.Description)) +
-                (comparisonFailed ? " · 源码比对失败" : "");
-            version.ForeColor = comparisonFailed ? Attention : Muted;
+            string unknownVersion = info.Failed ? "读取失败（详情）" :
+                String.IsNullOrWhiteSpace(info.Description) ? "版本未知" :
+                info.Description.Length > 24 ? "版本未知（详情）" : info.Description;
+            version.Text = "已安装版本：" + (installedKnown ? info.Installed.Substring(0, 12) : unknownVersion) +
+                (comparisonFailed ? " · 源码比对失败（详情）" : "");
+            version.ForeColor = info.Failed ? Attention : Muted;
             tips.SetToolTip(version, installedKnown ? info.Installed +
                 (comparisonFailed ? "\r\n源码比对失败：" + info.Description : "") : info.Description);
             knownMismatch = info.Mismatch;
@@ -479,7 +505,7 @@ namespace WyVehicleAssetBridge.Setup
 
         private async Task PublishAsync(string target)
         {
-            if (busy) return;
+            if (busy || checking || activeInstallCount > 0) return;
             publishing = true;
             SetBusy(true);
             ShowDestinations();
@@ -524,7 +550,7 @@ namespace WyVehicleAssetBridge.Setup
                 {
                     lines.Enqueue(ex.Message);
                     publishStatus.ForeColor = Attention;
-                    publishStatus.Text = "发布失败：" + ex.Message;
+                    publishStatus.Text = "发布失败，请查看发布日志。";
                 }
                 finally
                 {

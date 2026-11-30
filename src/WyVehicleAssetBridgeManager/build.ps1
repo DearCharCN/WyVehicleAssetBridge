@@ -6,4 +6,5 @@ $output = Join-Path $repoRoot 'WyVehicleAssetBridgeManager.exe'
 $manifest = Join-Path $PSScriptRoot 'app.manifest'
 & $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 "/win32manifest:$manifest" "/out:$output" /reference:System.dll,System.Core.dll,System.Windows.Forms.dll,System.Drawing.dll,System.Web.Extensions.dll,System.Management.dll @sources
 if ($LASTEXITCODE -ne 0) { throw "Manager compiler failed ($LASTEXITCODE)." }
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'app.config') -Destination ($output + '.config') -Force
 Write-Host $output

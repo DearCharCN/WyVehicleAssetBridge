@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -19,29 +19,22 @@ namespace WyVehicleAssetBridge.Setup
 
         private PublishCloseDialog(bool forMax, bool reopenInitially)
         {
+            SuspendLayout();
             Name = forMax ? "MaxPublishCloseDialog" : "UEPublishCloseDialog";
             Text = "发布插件";
             Font = new Font("Microsoft YaHei UI", 9F);
             ForeColor = Ink;
             BackColor = Color.White;
-            AutoScaleDimensions = new SizeF(96F, 96F);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            AutoSize = true;
-            AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            ClientSize = new Size(560, 300);
+            MinimumSize = new Size(320, 220);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             StartPosition = FormStartPosition.CenterParent;
             ShowInTaskbar = false;
             MinimizeBox = false;
             MaximizeBox = false;
 
-            var body = new TableLayoutPanel {
-                Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                ColumnCount = 1, RowCount = 4, Padding = new Padding(24), Margin = Padding.Empty,
-                MinimumSize = new Size(500, 0)
-            };
-            body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            for (int row = 0; row < body.RowCount; ++row)
-                body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            var body = UiLayout.Stack();
+            body.Padding = new Padding(20);
             Controls.Add(body);
 
             var title = new Label {
@@ -50,58 +43,68 @@ namespace WyVehicleAssetBridge.Setup
                 Font = new Font(Font.FontFamily, 12F, FontStyle.Bold),
                 Margin = new Padding(0, 0, 0, 12)
             };
-            body.Controls.Add(title, 0, 0);
+            UiLayout.Wrap(title, body);
+            UiLayout.Add(body, title);
             var explanation = new Label {
                 AutoSize = true, Dock = DockStyle.Fill, ForeColor = Muted,
-                MaximumSize = new Size(452, 0), Margin = new Padding(0, 0, 0, 16),
+                Margin = new Padding(0, 0, 0, 16),
                 Text = forMax
                     ? "请先在 3ds Max 中保存当前文件并关闭 3ds Max，然后点击“我已关闭”。"
                     : "保存未保存的资源后关闭 UE，关闭完成后继续发布插件。也可手动保存并关闭 UE，再点击“我已手动关闭”；本次不会自动重开。"
             };
-            body.Controls.Add(explanation, 0, 1);
+            UiLayout.Wrap(explanation, body);
+            UiLayout.Add(body, explanation);
             status = new Label {
                 Name = "PublishCloseStatus", AutoSize = true, Dock = DockStyle.Fill,
-                MaximumSize = new Size(452, 0), ForeColor = Attention,
+                ForeColor = Attention,
                 Margin = new Padding(0, 0, 0, 16), Visible = false
             };
-            body.Controls.Add(status, 0, 2);
+            UiLayout.Wrap(status, body);
+            UiLayout.Add(body, status);
 
-            var actions = new TableLayoutPanel {
+            var actions = new FlowLayoutPanel {
                 AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Dock = DockStyle.Fill,
-                ColumnCount = 3, RowCount = forMax ? 1 : 2, Margin = Padding.Empty
+                WrapContents = true, Margin = Padding.Empty
             };
-            actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            actions.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            actions.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             proceed = CreateButton(forMax ? "我已关闭" : "保存文件并关闭", true);
             proceed.Name = "ConfirmPublishClose";
-            actions.Controls.Add(proceed, 0, 0);
+            actions.Controls.Add(proceed);
             if (!forMax)
             {
                 manual = CreateButton("我已手动关闭", false);
                 manual.Name = "ConfirmManualUEClose";
                 manual.Anchor = AnchorStyles.None;
                 manual.Margin = new Padding(10, 0, 10, 0);
-                actions.Controls.Add(manual, 1, 0);
+                actions.Controls.Add(manual);
             }
             var cancel = CreateButton(forMax ? "不发布" : "否", false);
             cancel.Name = "CancelPublishClose";
             cancel.DialogResult = DialogResult.Cancel;
-            actions.Controls.Add(cancel, 2, 0);
+            actions.Controls.Add(cancel);
+            UiLayout.Add(body, actions);
             if (!forMax)
             {
-                actions.RowStyles.Add(new RowStyle(SizeType.AutoSize));
                 reopen = new CheckBox {
                     Name = "ReopenUEAfterPublish", Text = "发布完成后打开UE", AutoSize = true,
                     Checked = reopenInitially, Margin = new Padding(0, 10, 0, 0)
                 };
-                actions.Controls.Add(reopen, 0, 1);
-                actions.SetColumnSpan(reopen, 3);
+                UiLayout.Add(body, reopen);
             }
-            body.Controls.Add(actions, 0, 3);
+            Shown += delegate {
+                ClientSize = new Size(ClientSize.Width, Math.Max(ClientSize.Height, body.PreferredSize.Height));
+                UiLayout.FitToWorkingArea(this);
+            };
+            status.VisibleChanged += delegate {
+                if (!Visible) return;
+                ClientSize = new Size(ClientSize.Width, Math.Max(ClientSize.Height, body.PreferredSize.Height));
+                UiLayout.FitToWorkingArea(this);
+            };
             AcceptButton = proceed;
             CancelButton = cancel;
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            ResumeLayout(false);
+            PerformLayout();
         }
 
         private static Button CreateButton(string caption, bool primary)
@@ -109,7 +112,7 @@ namespace WyVehicleAssetBridge.Setup
             var button = new Button {
                 Text = caption, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 MinimumSize = new Size(primary ? 140 : 88, 36), Padding = new Padding(12, 4, 12, 4),
-                Margin = Padding.Empty, FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand,
+                Margin = new Padding(0, 0, 8, 6), FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand,
                 BackColor = primary ? Good : Color.White, ForeColor = primary ? Color.White : Ink
             };
             button.FlatAppearance.BorderColor = primary ? Good : Color.FromArgb(192, 202, 207);

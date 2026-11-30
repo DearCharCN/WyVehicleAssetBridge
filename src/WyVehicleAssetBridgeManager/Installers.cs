@@ -6,14 +6,33 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Threading;
 using Microsoft.Win32;
 
 namespace WyVehicleAssetBridge.Setup
 {
+    internal sealed class InstallProgress
+    {
+        internal int StepIndex, StepCount;
+        internal string Caption;
+        internal int? Percent;
+        internal long BytesCompleted;
+        internal long? BytesTotal;
+        internal string LogPath;
+    }
+
+    internal sealed class InstallResult
+    {
+        internal bool RestartRequired;
+        internal string LogDirectory;
+    }
+
     // Called on the UI's worker thread. Download/verification never elevates this app.
     // Only the selected vendor installer is elevated, after its signature is verified.
     internal static class Installers
     {
+        internal enum VendorInstaller { Msi, WindowsSdk, VisualStudio }
+
         // Official sources / supported unattended installer arguments:
         // https://cmake.org/download/
         // https://aps.autodesk.com/developer/overview/3ds-max-api
@@ -26,88 +45,139 @@ namespace WyVehicleAssetBridge.Setup
         // The installed headers/libraries retain the 10.0.22621.0 target directory.
         private const string WindowsSdkUrl = "https://go.microsoft.com/fwlink/?linkid=2311806";
         private const string SdkVersion = "10.0.22621.0";
-        private static readonly object InstallLock = new object();
+        // Downloads and signature verification run independently. Only vendor
+        // installers share a slot, because they can all invoke Windows Installer.
+        private static readonly SemaphoreSlim InstallerSlot = new SemaphoreSlim(1, 1);
+        private static readonly object ProcessPathLock = new object();
 
-        internal static bool RestartRequired { get; private set; }
+        private sealed class InstallContext
+        {
+            internal Action<InstallProgress> Progress;
+            internal CancellationToken Cancellation;
+            internal InstallResult Result;
+            internal string InstallerLog;
+            internal string Cache { get { return Result.LogDirectory; } }
+            internal void Report(int step, string caption, int? percent)
+            {
+                ReportProgress(Progress, step, caption, percent, 0, null, InstallerLog ?? Cache);
+            }
+            internal void Prepare()
+            {
+                Cancellation.ThrowIfCancellationRequested();
+                Report(2, "正在准备安装文件和日志目录", null);
+                Directory.CreateDirectory(Cache);
+                Report(2, "安装文件和日志目录已准备", 100);
+            }
+        }
+
+        static Installers()
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+        }
 
         internal static void Install(string key, Action<string> progress)
         {
-            if (progress == null) progress = delegate { };
-            if (!Environment.Is64BitOperatingSystem)
-                throw new NotSupportedException("此项目需要 64 位 Windows。");
-            if (!System.Threading.Monitor.TryEnter(InstallLock))
-                throw new InvalidOperationException("已有环境安装正在进行，请等待它结束。");
-            try
-            {
-                string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "WyVehicleAssetBridge", "Installers", DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"));
-                Directory.CreateDirectory(cache);
-                progress("安装文件和日志目录：" + cache);
-                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-                switch (key)
-                {
-                    case "CMake": InstallCMake(cache, progress); break;
-                    case "MaxSdk": InstallMaxSdk(cache, progress); break;
-                    case "WindowsSdk": InstallWindowsSdk(cache, progress); break;
-                    case "Toolchain": InstallToolchain(cache, progress); break;
-                    default: throw new ArgumentException("此项目不支持自动安装：" + key, "key");
-                }
-                if (RestartRequired)
-                    progress("安装器要求重启 Windows。请先保存工作并自行重启；此工具不会自动重启。");
-            }
-            finally { System.Threading.Monitor.Exit(InstallLock); }
+            Install(key, delegate(InstallProgress value) {
+                if (progress != null) progress(String.Format("[{0}/{1}] {2}{3}", value.StepIndex,
+                    value.StepCount, value.Caption, value.Percent.HasValue ? " " + value.Percent.Value + "%" : ""));
+            }, CancellationToken.None);
         }
 
-        private static void InstallCMake(string cache, Action<string> progress)
+        internal static InstallResult Install(string key, Action<InstallProgress> progress, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (key != "CMake" && key != "MaxSdk" && key != "WindowsSdk" && key != "Toolchain")
+                throw new ArgumentException("此项目不支持自动安装：" + key, "key");
+            var context = new InstallContext {
+                Progress = progress, Cancellation = cancellationToken,
+                Result = new InstallResult { LogDirectory = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "WyVehicleAssetBridge", "Installers", DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")) }
+            };
+            context.Report(1, "正在检查现有环境", null);
+            if (!Environment.Is64BitOperatingSystem)
+                throw new NotSupportedException("此项目需要 64 位 Windows。");
+            switch (key)
+            {
+                case "CMake": InstallCMake(context); break;
+                case "MaxSdk": InstallMaxSdk(context); break;
+                case "WindowsSdk": InstallWindowsSdk(context); break;
+                case "Toolchain": InstallToolchain(context); break;
+            }
+            if (context.Result.RestartRequired)
+                context.Report(7, "安装已验证；请保存工作后自行重启 Windows", 100);
+            return context.Result;
+        }
+
+        private static void InstallCMake(InstallContext context)
         {
             string installed = FindCMake();
             if (installed != null)
             {
-                progress("已找到 CMake 3.21 或更新版本：" + installed);
+                context.Report(7, "已验证 CMake 3.21+：" + installed, 100);
                 return;
             }
-            string package = Download(CMakeUrl, Path.Combine(cache, "cmake-3.31.12-windows-x86_64.msi"), "Kitware, Inc.", progress);
-            string log = Path.Combine(cache, "cmake-install.log");
+            context.Prepare();
+            string package = Download(CMakeUrl, Path.Combine(context.Cache, "cmake-3.31.12-windows-x86_64.msi"), "Kitware, Inc.", context);
+            string log = Path.Combine(context.Cache, "cmake-install.log");
             RunElevated(MsiExecPath(), "/i " + Quote(package) +
-                " ALLUSERS=1 ADD_CMAKE_TO_PATH=System /passive /norestart REBOOT=ReallySuppress /L*v " + Quote(log), cache, log, progress);
+                " ALLUSERS=1 ADD_CMAKE_TO_PATH=System /passive /norestart REBOOT=ReallySuppress /L*v " + Quote(log), log, context, VendorInstaller.Msi);
+            context.Report(7, "正在验证 CMake 安装结果", null);
             RefreshProcessPath();
             installed = FindCMake();
             if (installed == null) throw new InvalidOperationException("CMake 安装器结束，但没有找到可运行的 CMake 3.21+。请查看：" + log);
-            progress("CMake 已验证：" + installed);
+            context.Report(7, "CMake 已验证：" + installed, 100);
         }
 
-        private static void InstallMaxSdk(string cache, Action<string> progress)
+        private static void InstallMaxSdk(InstallContext context)
         {
-            string package = Download(MaxSdkUrl, Path.Combine(cache, "SDK_3dsMax2025.msi"), "Autodesk, Inc.", progress);
-            string log = Path.Combine(cache, "max2025-sdk-install.log");
+            context.Prepare();
+            string package = Download(MaxSdkUrl, Path.Combine(context.Cache, "SDK_3dsMax2025.msi"), "Autodesk, Inc.", context);
+            string log = Path.Combine(context.Cache, "max2025-sdk-install.log");
             RunElevated(MsiExecPath(), "/i " + Quote(package) +
-                " /passive /norestart REBOOT=ReallySuppress /L*v " + Quote(log), cache, log, progress);
+                " /passive /norestart REBOOT=ReallySuppress /L*v " + Quote(log), log, context, VendorInstaller.Msi);
+            context.Report(7, "正在验证 3ds Max SDK 安装结果", null);
             // The package's own Directory table selects the supported default SDK location.
             // The UI re-scans the machine and writes the chosen SDK path to the project INI.
             string sdk = Path.Combine(ProgramFiles64(), "Autodesk", "3ds Max 2025 SDK", "maxsdk");
-            if (Detection.Validate("MaxSdk", sdk).Length == 0) progress("3ds Max 2025 SDK 已验证：" + sdk);
-            else progress("3ds Max 2025 SDK 安装器已完成。请在刷新检测后确认 SDK 路径；若使用了自定义安装目录，请选择其 maxsdk 文件夹。日志：" + log);
+            if (Detection.Validate("MaxSdk", sdk).Length != 0)
+            {
+                // Existing installs can have a custom MSI target. Reuse the same
+                // registry, uninstall-entry and environment discovery as the UI.
+                var found = Detection.Scan(AppDomain.CurrentDomain.BaseDirectory, null);
+                if (!found.TryGetValue("MaxSdk", out sdk) || Detection.Validate("MaxSdk", sdk).Length != 0)
+                    throw new InvalidOperationException("3ds Max SDK 安装器已结束，但未验证到完整的 2025 SDK。若使用了自定义目录，请选择其 maxsdk 文件夹。日志：" + log);
+            }
+            context.Report(7, "3ds Max 2025 SDK 已验证：" + sdk, 100);
         }
 
-        private static void InstallWindowsSdk(string cache, Action<string> progress)
+        private static void InstallWindowsSdk(InstallContext context)
         {
-            string package = Download(WindowsSdkUrl, Path.Combine(cache, "winsdksetup-22621.exe"), "Microsoft Corporation", progress);
+            string root = FindWindowsSdkRoot();
+            if (root != null)
+            {
+                context.Report(7, "Windows SDK " + SdkVersion + " 已验证：" + root, 100);
+                return;
+            }
+            context.Prepare();
+            string package = Download(WindowsSdkUrl, Path.Combine(context.Cache, "winsdksetup-22621.exe"), "Microsoft Corporation", context);
             FileVersionInfo version = FileVersionInfo.GetVersionInfo(package);
             if (version.FileMajorPart != 10 || version.FileBuildPart != 22621)
                 throw new InvalidOperationException("官方 SDK 下载地址返回了意外版本：" + version.FileVersion + "。未执行安装。");
-            string log = Path.Combine(cache, "windows-sdk-install.log");
+            string log = Path.Combine(context.Cache, "windows-sdk-install.log");
             // Real SDK installation registers KitsRoot10 and installs desktop headers,
             // x64/x86 libraries and tools. Merely unpacking an SDK would not do this.
             RunElevated(package, "/features OptionId.DesktopCPPx64 OptionId.DesktopCPPx86" +
-                " /quiet /norestart /log " + Quote(log), cache, log, progress);
-            string root = FindWindowsSdkRoot();
+                " /quiet /norestart /log " + Quote(log), log, context, VendorInstaller.WindowsSdk);
+            context.Report(7, "正在验证 Windows SDK 安装结果", null);
+            root = FindWindowsSdkRoot();
             if (root == null)
                 throw new InvalidOperationException("Windows SDK 安装器结束，但未检测到完整的 " + SdkVersion +
                     " 头文件、x64 库和 rc.exe。请查看：" + log);
-            progress("Windows SDK " + SdkVersion + " 已安装并注册：" + root);
+            context.Report(7, "Windows SDK " + SdkVersion + " 已安装并注册：" + root, 100);
         }
 
-        private static void InstallToolchain(string cache, Action<string> progress)
+        private static void InstallToolchain(InstallContext context)
         {
             string vswhere = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
                 "Microsoft Visual Studio", "Installer", "vswhere.exe");
@@ -123,21 +193,27 @@ namespace WyVehicleAssetBridge.Setup
             string edition = "buildtools";
             if (!String.IsNullOrWhiteSpace(instance))
             {
+                if (Detection.Validate("Toolchain", instance).Length == 0)
+                {
+                    context.Report(7, "VS 2022 v143 x64 工具链与 MSBuild 已验证：" + instance, 100);
+                    return;
+                }
                 if (String.Equals(product, "Microsoft.VisualStudio.Product.Community", StringComparison.OrdinalIgnoreCase)) edition = "community";
                 else if (String.Equals(product, "Microsoft.VisualStudio.Product.Professional", StringComparison.OrdinalIgnoreCase)) edition = "professional";
                 else if (String.Equals(product, "Microsoft.VisualStudio.Product.Enterprise", StringComparison.OrdinalIgnoreCase)) edition = "enterprise";
                 else if (!String.Equals(product, "Microsoft.VisualStudio.Product.BuildTools", StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("发现不支持自动修改的 VS 2022 产品：" + product + "，路径：" + instance);
-                progress("为现有 Visual Studio 2022 补齐 v143 C++ 工具：" + instance);
+                context.Report(1, "将为现有 Visual Studio 2022 补齐 v143 C++ 工具", null);
             }
             else
             {
                 instance = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
                     "Microsoft Visual Studio", "2022", "BuildTools");
-                progress("未找到 VS 2022，将安装 Visual Studio 2022 Build Tools：" + instance);
+                context.Report(1, "未找到 VS 2022，将安装 Visual Studio 2022 Build Tools", null);
             }
+            context.Prepare();
             string bootstrapper = Download("https://aka.ms/vs/17/release/vs_" + edition + ".exe",
-                Path.Combine(cache, "vs_" + edition + ".exe"), "Microsoft Corporation", progress);
+                Path.Combine(context.Cache, "vs_" + edition + ".exe"), "Microsoft Corporation", context);
             string workload = edition == "buildtools" ? "Microsoft.VisualStudio.Workload.VCTools" :
                 "Microsoft.VisualStudio.Workload.NativeDesktop";
             string args = (!String.IsNullOrWhiteSpace(product) ? "modify " : "") + "--installPath " + Quote(instance) +
@@ -148,16 +224,20 @@ namespace WyVehicleAssetBridge.Setup
             // --wait is a bootstrapper option (not supported by Installer/setup.exe).
             // It makes the exit code describe the finished install/modify operation.
             string vsLog = Path.Combine(Path.GetTempPath(), "dd_setup_*.log");
-            RunElevated(bootstrapper, args, cache, vsLog, progress);
+            RunElevated(bootstrapper, args, vsLog, context, VendorInstaller.VisualStudio);
+            context.Report(7, "正在验证 VS 2022 v143 与 MSBuild", null);
             if (Detection.Validate("Toolchain", instance).Length != 0)
                 throw new InvalidOperationException("VS 安装器结束，但目标实例缺少 v143 x64 编译器或 MSBuild：" + instance +
                     "。请查看 " + vsLog + " 并重新检测。");
-            progress("VS 2022 v143 x64 工具链与 MSBuild 已验证：" + instance);
+            context.Report(7, "VS 2022 v143 x64 工具链与 MSBuild 已验证：" + instance, 100);
         }
 
-        private static string Download(string url, string destination, string publisher, Action<string> progress)
+        private static string Download(string url, string destination, string publisher, InstallContext context)
         {
-            progress("下载官方安装器：" + url);
+            context.Cancellation.ThrowIfCancellationRequested();
+            if (new Uri(url).Scheme != Uri.UriSchemeHttps)
+                throw new InvalidOperationException("安装器必须从 HTTPS 官方地址下载。");
+            context.Report(3, "正在连接官方下载地址", null);
             string partial = destination + ".partial";
             try
             {
@@ -166,74 +246,163 @@ namespace WyVehicleAssetBridge.Setup
                 request.MaximumAutomaticRedirections = 8;
                 request.Timeout = 60000;
                 request.ReadWriteTimeout = 120000;
-                request.UserAgent = "WyVehicleAssetBridge-EnvironmentSetup/0.1";
+                request.UserAgent = "WyVehicleAssetBridge-EnvironmentSetup/0.2";
+                // Abort also interrupts a blocked response/read when the user cancels.
+                using (context.Cancellation.Register(request.Abort))
                 using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
                 {
                     if (response.ResponseUri.Scheme != Uri.UriSchemeHttps)
                         throw new InvalidOperationException("安装器下载被重定向到非 HTTPS 地址，已拒绝。");
                     using (Stream input = response.GetResponseStream())
                     using (FileStream output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    {
-                        byte[] buffer = new byte[128 * 1024];
-                        long total = 0;
-                        long nextReport = 16L * 1024 * 1024;
-                        int read;
-                        while ((read = input.Read(buffer, 0, buffer.Length)) != 0)
-                        {
-                            output.Write(buffer, 0, read);
-                            total += read;
-                            if (total >= nextReport)
-                            {
-                                progress(String.Format("已下载 {0:N1} MB{1}", total / 1048576.0,
-                                    response.ContentLength > 0 ? " / " + (response.ContentLength / 1048576.0).ToString("N1") + " MB" : ""));
-                                nextReport = total + 16L * 1024 * 1024;
-                            }
-                        }
-                        if (total == 0 || (response.ContentLength >= 0 && total != response.ContentLength))
-                            throw new IOException("安装器下载不完整，请重试。");
-                    }
+                        CopyDownload(input, output, response.ContentLength, delegate(InstallProgress value) {
+                            value.LogPath = context.Cache;
+                            if (context.Progress != null) context.Progress(value);
+                        }, context.Cancellation);
                 }
+                context.Cancellation.ThrowIfCancellationRequested();
                 File.Move(partial, destination);
+                context.Report(4, "正在验证安装包数字签名与发布者", null);
                 VerifyPublisher(destination, publisher);
-                progress("已验证安装器的有效数字签名，发布者：" + publisher);
+                context.Cancellation.ThrowIfCancellationRequested();
+                context.Report(4, "数字签名已验证：" + publisher, 100);
                 return destination;
             }
-            catch
+            catch (Exception error)
             {
                 if (File.Exists(partial)) File.Delete(partial);
+                if (context.Cancellation.IsCancellationRequested)
+                    throw new OperationCanceledException("安装包下载或验证已取消。", error, context.Cancellation);
                 throw;
             }
         }
 
-        private static void RunElevated(string executable, string arguments, string workingDirectory,
-            string log, Action<string> progress)
+        // Kept separate from HTTP so byte accounting, cancellation, incomplete
+        // responses and simultaneous downloads can be exercised without a network.
+        internal static long CopyDownload(Stream input, Stream output, long expectedLength,
+            Action<InstallProgress> progress, CancellationToken cancellationToken)
         {
-            progress("开始安装；Windows 可能请求管理员授权。请等待安装器完成。");
-            progress("安装日志：" + log);
+            cancellationToken.ThrowIfCancellationRequested();
+            byte[] buffer = new byte[128 * 1024];
+            long total = 0;
+            long? length = expectedLength > 0 ? (long?)expectedLength : null;
+            ReportProgress(progress, 3, "正在下载安装包", length.HasValue ? (int?)0 : null, total, length, null);
+            Stopwatch elapsed = Stopwatch.StartNew();
+            int read;
+            while ((read = input.Read(buffer, 0, buffer.Length)) != 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                output.Write(buffer, 0, read);
+                total += read;
+                if (expectedLength >= 0 && total > expectedLength)
+                    throw new IOException("安装器下载大小超过服务器声明，请重试。");
+                if (elapsed.ElapsedMilliseconds >= 150)
+                {
+                    int? percent = length.HasValue ? (int?)(int)Math.Min(100, total * 100.0 / length.Value) : null;
+                    ReportProgress(progress, 3, "正在下载安装包", percent, total, length, null);
+                    elapsed.Restart();
+                }
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (total == 0 || (expectedLength >= 0 && total != expectedLength))
+                throw new IOException("安装器下载不完整，请重试。");
+            ReportProgress(progress, 3, "安装包下载完成", 100, total, length, null);
+            return total;
+        }
+
+        private static void ReportProgress(Action<InstallProgress> progress, int step, string caption,
+            int? percent, long bytesCompleted, long? bytesTotal, string log)
+        {
+            if (progress != null) progress(new InstallProgress {
+                StepIndex = step, StepCount = 7, Caption = caption, Percent = percent,
+                BytesCompleted = bytesCompleted, BytesTotal = bytesTotal, LogPath = log
+            });
+        }
+
+        private static void RunElevated(string executable, string arguments, string log,
+            InstallContext context, VendorInstaller vendor)
+        {
+            context.InstallerLog = log;
             ProcessStartInfo info = new ProcessStartInfo(executable, arguments);
             info.UseShellExecute = true;
             info.Verb = "runas";
-            info.WorkingDirectory = workingDirectory;
+            info.WorkingDirectory = context.Cache;
             // UAC/vendor progress may be displayed; do not elevate the parent UI.
             try
             {
-                using (Process process = Process.Start(info))
-                {
-                    if (process == null) throw new InvalidOperationException("无法启动安装器。");
-                    while (!process.WaitForExit(30000)) progress("安装仍在进行，请勿关闭安装器。日志：" + log);
-                    int code = process.ExitCode;
-                    if (code == 3010 || code == 1641) { RestartRequired = true; return; }
-                    if (code == 0) return;
-                    if (code == 1602 || code == 1223) throw new OperationCanceledException("安装已由用户取消。");
-                    if (code == 1618) throw new InvalidOperationException("Windows 中另一个安装任务尚未完成。请等待后重试。日志：" + log);
-                    throw new InvalidOperationException("安装失败，退出码 " + code + "（0x" + code.ToString("X8") + "）。日志：" + log);
-                }
+                context.Result.RestartRequired = ExecuteInstaller(delegate {
+                    ReportProgress(context.Progress, 6, "等待管理员授权并启动安装器", null, 0, null, log);
+                    using (Process process = Process.Start(info))
+                    {
+                        if (process == null) throw new InvalidOperationException("无法启动安装器。");
+                        string caption = vendor != VendorInstaller.Msi ? "正在安装；安装器可能继续下载组件，未提供百分比" :
+                            "正在安装；安装器未提供百分比";
+                        ReportProgress(context.Progress, 6, caption, null, 0, null, log);
+                        Stopwatch elapsed = Stopwatch.StartNew();
+                        // Cancellation after launch must not kill a vendor installer.
+                        // It can leave machine-wide installation state inconsistent.
+                        while (!process.WaitForExit(1000))
+                            if (elapsed.ElapsedMilliseconds >= 5000)
+                            {
+                                ReportProgress(context.Progress, 6, caption, null, 0, null, log);
+                                elapsed.Restart();
+                            }
+                        return process.ExitCode;
+                    }
+                }, context.Progress, context.Cancellation, log, 10000, 15 * 60 * 1000, vendor);
             }
             catch (Win32Exception error)
             {
                 if (error.NativeErrorCode == 1223) throw new OperationCanceledException("管理员授权已取消，未执行安装。", error);
                 throw;
             }
+        }
+
+        // The executor seam keeps queue/retry/cancellation tests isolated from
+        // elevation and installation. In production it only invokes RunElevated's
+        // verified vendor executable and returns that process's actual exit code.
+        internal static bool ExecuteInstaller(Func<int> execute, Action<InstallProgress> progress,
+            CancellationToken cancellationToken, string log, int retryDelayMilliseconds, int retryTimeoutMilliseconds,
+            VendorInstaller vendor = VendorInstaller.Msi)
+        {
+            if (execute == null) throw new ArgumentNullException("execute");
+            if (retryDelayMilliseconds < 1 || retryTimeoutMilliseconds < 1)
+                throw new ArgumentOutOfRangeException("retryDelayMilliseconds");
+            cancellationToken.ThrowIfCancellationRequested();
+            ReportProgress(progress, 5, "正在等待系统安装器空闲", null, 0, null, log);
+            InstallerSlot.Wait(cancellationToken);
+            try
+            {
+                Stopwatch busyTime = null;
+                while (true)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    ReportProgress(progress, 6, "正在启动系统安装器", null, 0, null, log);
+                    int code = execute();
+                    // Once launched, finish and validate even if cancellation was
+                    // requested while the installer was running.
+                    if (code == 0) return false;
+                    if (code == 3010 || code == 1641) return true;
+                    // Visual Studio's bootstrapper has its own cancellation and
+                    // busy codes. Do not assign these meanings to MSI/SDK exits.
+                    // https://learn.microsoft.com/visualstudio/install/use-command-line-parameters-to-install-visual-studio#error-codes
+                    if (code == 1602 || code == 1223 || (vendor == VendorInstaller.VisualStudio && code == 5004))
+                        throw new OperationCanceledException("安装已由用户取消。");
+                    bool anotherInstall = code == 1618 || (vendor == VendorInstaller.VisualStudio && code == 1001);
+                    if (!anotherInstall)
+                        throw new InvalidOperationException("安装失败，退出码 " + code + "（0x" + code.ToString("X8") + "）。日志：" + log);
+                    if (busyTime == null) busyTime = Stopwatch.StartNew();
+                    int remaining = retryTimeoutMilliseconds - (int)Math.Min(Int32.MaxValue, busyTime.ElapsedMilliseconds);
+                    if (remaining <= 0)
+                        throw new InvalidOperationException("等待 Windows 中的其他安装任务超时，请稍后重试。日志：" + log);
+                    ReportProgress(progress, 5, "其他程序正在安装，等待空闲后自动重试", null, 0, null, log);
+                    if (cancellationToken.WaitHandle.WaitOne(Math.Min(retryDelayMilliseconds, remaining)))
+                        cancellationToken.ThrowIfCancellationRequested();
+                    if (busyTime.ElapsedMilliseconds >= retryTimeoutMilliseconds)
+                        throw new InvalidOperationException("等待 Windows 中的其他安装任务超时，请稍后重试。日志：" + log);
+                }
+            }
+            finally { InstallerSlot.Release(); }
         }
 
         private static string Quote(string value)
@@ -278,10 +447,13 @@ namespace WyVehicleAssetBridge.Setup
 
         private static void RefreshProcessPath()
         {
-            string machine = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Machine) ?? "";
-            string user = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User) ?? "";
-            string current = Environment.GetEnvironmentVariable("PATH") ?? "";
-            Environment.SetEnvironmentVariable("PATH", machine + ";" + user + ";" + current);
+            lock (ProcessPathLock)
+            {
+                string machine = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.Machine) ?? "";
+                string user = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User) ?? "";
+                string current = Environment.GetEnvironmentVariable("PATH") ?? "";
+                Environment.SetEnvironmentVariable("PATH", machine + ";" + user + ";" + current);
+            }
         }
 
         private static string FindCMake()
