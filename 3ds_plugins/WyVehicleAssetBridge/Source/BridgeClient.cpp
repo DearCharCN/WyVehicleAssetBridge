@@ -1,15 +1,20 @@
 #include <winsock2.h>
+#include <mstcpip.h>
 #include <ws2tcpip.h>
 #include <bcrypt.h>
 #include "BridgeClient.h"
 #include "BridgeCompare.h"
 #include "MaxScene.h"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <chrono>
 #include <filesystem>
 #include <map>
 #include <limits>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 namespace
 {
@@ -440,39 +445,87 @@ void Transfer(SOCKET sock, char* data, size_t length, bool writing, const WyBrid
         length -= n;
     }
 }
+Json DecodeReply(const std::string& bytes)
+{
+    auto reply = Json::parse(bytes);
+    if (!reply.value("ok", false))
+        throw std::runtime_error(reply.value("error", "UE 操作失败。"));
+    return reply;
+}
 } // namespace
 
 WyBridgeClient::WyBridgeClient()
 {
     WSADATA data{};
     winsock_ = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    if (winsock_)
+        monitor_ = std::thread(&WyBridgeClient::MonitorConnection, this);
 }
 WyBridgeClient::~WyBridgeClient()
 {
-    Disconnect();
+    PauseConnection();
+    {
+        std::lock_guard lock(monitorMutex_);
+        stopping_ = true;
+    }
+    monitorWake_.notify_all();
+    if (monitor_.joinable())
+        monitor_.join();
+    CloseSocket(false);
     if (winsock_)
         WSACleanup();
 }
-void WyBridgeClient::Disconnect()
+void WyBridgeClient::CloseSocket(bool pauseOnLoss)
 {
     std::lock_guard lock(socketMutex_);
+    if (online_ && pauseOnLoss)
+        paused_ = true;
+    online_ = false;
     if (socket_ != INVALID_SOCKET)
         closesocket(socket_);
     socket_ = INVALID_SOCKET;
-    compared_ = false;
-    retryQuietRefresh_ = false;
 }
 void WyBridgeClient::Interrupt()
 {
     std::lock_guard lock(socketMutex_);
+    online_ = false;
     if (socket_ != INVALID_SOCKET)
         shutdown(socket_, SD_BOTH);
 }
+void WyBridgeClient::PauseConnection()
+{
+    paused_ = true;
+    Interrupt();
+    std::unique_lock io(ioMutex_, std::try_to_lock);
+    if (io.owns_lock())
+        CloseSocket(false);
+    monitorWake_.notify_one();
+}
+
+void WyBridgeClient::SetSessionVehicleName(std::string name)
+{
+    {
+        std::lock_guard lock(monitorMutex_);
+        if (sessionVehicleName_ == name)
+            return;
+        sessionVehicleName_ = std::move(name);
+    }
+    monitorWake_.notify_one();
+}
+Json WyBridgeClient::HelloRequest()
+{
+    std::lock_guard lock(monitorMutex_);
+    return {{"op", "hello"}, {"maxPid", GetCurrentProcessId()}, {"vehicleName", sessionVehicleName_}};
+}
 void WyBridgeClient::Connect(const WyBridgeTask& task)
 {
+    std::lock_guard io(ioMutex_);
     task.checkpoint();
-    if (socket_ != INVALID_SOCKET)
+    if (IsPaused())
+        throw std::runtime_error("UE 已断开，请点击重新连接。");
+    if (IsConnected())
         return;
+    CloseSocket(false);
     if (!winsock_)
         throw std::runtime_error("Windows TCP 初始化失败。");
     int port = 51976;
@@ -518,26 +571,68 @@ void WyBridgeClient::Connect(const WyBridgeTask& task)
         DWORD timeout = 60000;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&timeout), sizeof(timeout));
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<char*>(&timeout), sizeof(timeout));
-        hello_ = Request({{"op", "hello"}}, task);
+        // TCP keepalive also covers a long in-flight UE build, while application
+        // heartbeats use the same request stream during idle/local work.
+        tcp_keepalive keepalive{1, 10000, 3000};
+        DWORD unused = 0;
+        WSAIoctl(s, SIO_KEEPALIVE_VALS, &keepalive, sizeof(keepalive), nullptr, 0, &unused, nullptr, nullptr);
+        auto hello = HelloRequest();
+        auto bytes = hello.dump();
+        TransferFrame(bytes, task);
+        hello_ = DecodeReply(bytes);
         if (hello_.value("service", "") != "WyVehicleAssetBridge" || hello_.value("protocol", 0) != 1)
             throw std::runtime_error("UE 插件协议版本不匹配。");
+        heartbeatSupported_ = hello_.value("multiClient", false);
+        if (heartbeatSupported_)
+        {
+            // A valid editor job can take minutes. TCP keepalive plus shutdown
+            // wake the current request if the peer or transport disappears.
+            timeout = 0;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&timeout), sizeof(timeout));
+        }
+        heartbeatIntervalMs_ = 1000 * std::clamp(hello_.value("heartbeatSeconds", 3), 1, 60);
+        heartbeatTimeoutMs_ = 1000 * std::clamp(hello_.value("heartbeatTimeoutSeconds", 15), 2, 120);
+        lastPing_ = GetTickCount64();
+        advertisedName_ = hello.at("vehicleName").get<std::string>();
+        {
+            std::lock_guard lock(socketMutex_);
+            task.checkpoint();
+            if (paused_)
+                throw std::runtime_error("连接已取消。");
+            online_ = true;
+        }
+        monitorWake_.notify_one();
     }
     catch (...)
     {
-        Disconnect();
+        CloseSocket(false);
         throw;
     }
 }
-nlohmann::json WyBridgeClient::Request(const Json& request, const WyBridgeTask& task, bool guardLocalSource)
+nlohmann::json WyBridgeClient::Request(Json request, const WyBridgeTask& task, bool guardLocalSource)
+{
+    task.checkpoint();
+    if (!task.transferId.empty())
+        request["taskId"] = task.transferId;
+    // Let heartbeats run while a large job encodes or decodes its payload.
+    auto bytes = request.dump();
+    {
+        std::lock_guard io(ioMutex_);
+        if (!IsConnected())
+            throw std::runtime_error("请先连接 UE。");
+        TransferFrame(bytes, task, guardLocalSource);
+    }
+    task.checkpoint();
+    return DecodeReply(bytes);
+}
+void WyBridgeClient::TransferFrame(std::string& bytes, const WyBridgeTask& task, bool guardLocalSource)
 {
     task.checkpoint();
     if (socket_ == INVALID_SOCKET)
         throw std::runtime_error("请先连接 UE。");
-    auto bytes = request.dump();
     if (bytes.size() > MaxFrame)
         throw std::runtime_error("单次数据超过传输上限。");
     uint32_t length = htonl(static_cast<uint32_t>(bytes.size()));
-    Json result;
     try
     {
         Transfer(socket_, reinterpret_cast<char*>(&length), 4, true, task);
@@ -557,24 +652,23 @@ nlohmann::json WyBridgeClient::Request(const Json& request, const WyBridgeTask& 
             throw std::runtime_error("UE 响应帧长度无效。");
         bytes.resize(length);
         Transfer(socket_, bytes.data(), bytes.size(), false, task);
-        result = Json::parse(bytes);
         task.checkpoint();
     }
     catch (...)
     {
-        Disconnect();
+        CloseSocket(true);
         throw;
     }
-    if (!result.value("ok", false))
-        throw std::runtime_error(result.value("error", "UE 操作失败。"));
-    return result;
 }
 Json WyBridgeClient::Refresh(const WyBridgeTask& task, bool reconnect, const ConnectionChanged& onConnection, bool quiet)
 {
     task.checkpoint();
     task.report(L"正在连接 UE…");
     if (reconnect)
-        Disconnect();
+    {
+        std::lock_guard io(ioMutex_);
+        CloseSocket(false);
+    }
     compared_ = false;
     Json view = {{"connected", false},
                  {"error", ""},
@@ -597,22 +691,10 @@ Json WyBridgeClient::Refresh(const WyBridgeTask& task, bool reconnect, const Con
     retryQuietRefresh_ = false;
     try
     {
-        // Refresh the type list on an existing connection. If the editor has
-        // restarted, the handshake is safe to retry before taking a snapshot.
-        if (socket_ != INVALID_SOCKET)
-        {
-            try
-            {
-                hello_ = Request({{"op", "hello"}}, task);
-            }
-            catch (const std::exception&)
-            {
-                task.checkpoint();
-                if (socket_ != INVALID_SOCKET)
-                    throw;
-            }
-        }
-        Connect(task);
+        if (IsConnected())
+            hello_ = Request(HelloRequest(), task);
+        else
+            Connect(task);
         view["connected"] = true;
         view["project"] = hello_.at("project");
         view["types"] = hello_.at("types");
@@ -645,7 +727,7 @@ Json WyBridgeClient::Refresh(const WyBridgeTask& task, bool reconnect, const Con
             const bool incremental = hello_.value("itemSync", false);
             if (incremental)
                 request["incremental"] = true;
-            auto reply = Request(request, task);
+            auto reply = Request(std::move(request), task);
             if (incremental)
             {
                 cursor_ = reply.at("cursor").get<std::string>();
@@ -689,7 +771,7 @@ Json WyBridgeClient::Refresh(const WyBridgeTask& task, bool reconnect, const Con
     {
         compared_ = false;
         task.checkpoint();
-        if (quiet && socket_ != INVALID_SOCKET)
+        if (quiet && IsConnected())
         {
             retryQuietRefresh_ = true;
             return nullptr;
@@ -712,7 +794,7 @@ Json WyBridgeClient::Refresh(const WyBridgeTask& task, bool reconnect, const Con
     view["rows"] = Outline(view.at("vehicle"), scene.at("items"), remote, scene.at("outlineNodes"), compared_,
                            cache && hello_.value("hullItemSync", false), task,
                            nullptr, cache ? &statuses_ : nullptr);
-    if (socket_ == INVALID_SOCKET)
+    if (!IsConnected())
         view["connected"] = false;
     return view;
 }
@@ -731,11 +813,79 @@ void WyBridgeClient::SetVehicle(const Json& fields, const WyBridgeTask& task)
         WySetVehicleFields(fields);
         return Json(nullptr);
     });
+    SetSessionVehicleName(fields.at("name").get<std::string>());
     compared_ = false;
 }
 bool WyBridgeClient::CanPoll() const
 {
-    return retryQuietRefresh_ || (compared_ && !cursor_.empty());
+    return IsConnected() && (retryQuietRefresh_ || (compared_ && !cursor_.empty()));
+}
+bool WyBridgeClient::IsConnected() const
+{
+    return online_;
+}
+
+void WyBridgeClient::MonitorConnection()
+{
+    WyBridgeTask heartbeat;
+    heartbeat.checkpoint = [] {};
+    for (;;)
+    {
+        std::string vehicleName;
+        {
+            std::unique_lock lock(monitorMutex_);
+            monitorWake_.wait_for(lock, std::chrono::milliseconds(350));
+            if (stopping_)
+                return;
+            vehicleName = sessionVehicleName_;
+        }
+        if (!IsConnected())
+            continue;
+        std::unique_lock io(ioMutex_, std::try_to_lock);
+        if (!io.owns_lock() || !IsConnected())
+            continue;
+        // On a request/reply stream, an idle readable socket means closure or
+        // unexpected bytes. No scene window or blocking UI call is required.
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(socket_, &readable);
+        timeval immediate{};
+        if (select(0, &readable, nullptr, nullptr, &immediate) != 0)
+        {
+            CloseSocket(true);
+            continue;
+        }
+        if (!heartbeatSupported_ || (GetTickCount64() - lastPing_ < heartbeatIntervalMs_ && vehicleName == advertisedName_))
+            continue;
+        try
+        {
+            DWORD timeout = heartbeatTimeoutMs_;
+            setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&timeout), sizeof(timeout));
+            auto bytes = Json{{"op", "ping"}, {"vehicleName", vehicleName}}.dump();
+            TransferFrame(bytes, heartbeat);
+            DecodeReply(bytes);
+            timeout = 0;
+            setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<char*>(&timeout), sizeof(timeout));
+            advertisedName_ = std::move(vehicleName);
+            lastPing_ = GetTickCount64();
+        }
+        catch (...)
+        {
+            CloseSocket(true);
+        }
+    }
+}
+
+std::string WyBridgeClient::OpenSession(const WyBridgeTask& task, bool reconnect)
+{
+    if (reconnect)
+    {
+        std::lock_guard io(ioMutex_);
+        CloseSocket(false);
+        compared_ = retryQuietRefresh_ = false;
+    }
+    Connect(task);
+    return hello_.at("project").get<std::string>();
 }
 
 Json WyBridgeClient::CachedView(const WyBridgeTask& task) const
@@ -1036,6 +1186,62 @@ bool WyBridgeClient::LocalMatches(const std::string& id, const Json* item) const
     return item ? seen != localVersions_.end() && LocalVersion(*item) == seen->second : !localHeaders_.contains(id);
 }
 
+bool WyBridgeClient::RunUserTask(const WyBridgeTask& task, const std::function<void(const WyBridgeTask&)>& work)
+{
+    if (!IsConnected() || !hello_.value("taskQueue", false))
+    {
+        work(task);
+        return true;
+    }
+
+    static std::atomic<unsigned long long> nextId{0};
+    const std::string id = std::to_string(++nextId);
+    auto control = [&](const char* op) { return Request({{"op", op}, {"taskId", id}}, task); };
+    auto reply = control("beginTask");
+    bool running = reply.value("state", "") == "running";
+    try
+    {
+        while (!running)
+        {
+            const auto state = reply.at("state").get<std::string>();
+            if (state != "queued" && state != "ready")
+                throw std::runtime_error("UE 返回了未知的排队状态。");
+            if (task.waitCancelled() || (state == "ready" && !task.leaveWaiting()))
+            {
+                control("cancelTask");
+                return false;
+            }
+            if (state == "ready")
+            {
+                if (control("startTask").at("state") != "running")
+                    throw std::runtime_error("UE 未确认开始执行。");
+                running = true;
+                break;
+            }
+            task.waitingForTurn(reply.at("position").get<int>());
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            task.checkpoint();
+            if (!task.waitCancelled())
+                reply = control("taskStatus");
+        }
+        WyBridgeTask execution = task;
+        execution.transferId = id;
+        execution.report(L"正在执行…");
+        work(execution);
+    }
+    catch (...)
+    {
+        // If the connection or scene was lost, closing the socket also removes
+        // the server-side entry. Never leave a lease behind on a live connection.
+        try { control(running ? "endTask" : "cancelTask"); }
+        catch (...) { Interrupt(); }
+        throw;
+    }
+    try { control("endTask"); }
+    catch (...) { Interrupt(); throw; }
+    return true;
+}
+
 void WyBridgeClient::SyncSelected(const std::vector<std::string>& ids, bool toUE, const WyBridgeTask& task)
 {
     std::set<std::string> selected(ids.begin(), ids.end());
@@ -1129,13 +1335,16 @@ void WyBridgeClient::SyncSelected(const std::vector<std::string>& ids, bool toUE
             request["skeleton"] = *root;
         task.report(L"正在写入所选 UE 资源…");
         verifyRemote_.insert(checked.begin(), checked.end());
-        auto reply = Request(request, task, true);
+        std::vector<std::string> written;
+        for (const auto& item : request.at("items"))
+            written.push_back(item.at("id").get<std::string>());
+        auto reply = Request(std::move(request), task, true);
         if (reply.value("pending", false) || reply.value("reset", false))
             throw std::runtime_error("UE 尚未确认写入结果，请重新比对。");
         // Every written item must be read back from the live UE representation.
         const auto applied = ById(reply.at("items"));
-        for (const auto& item : request.at("items"))
-            if (!applied.contains(item.at("id").get_ref<const std::string&>()))
+        for (const auto& id : written)
+            if (!applied.contains(id))
                 throw std::runtime_error("UE 未返回所写节点的验证结果，请重新比对。");
         MergeRemote(reply, afterDirty_);
         verifyRemote_.clear();
@@ -1177,7 +1386,7 @@ void WyBridgeClient::Sync(const std::vector<std::string>& ids, bool toUE, const 
     Json read = {{"op", "read"}, {"vehicle", vehicle_}};
     if (!toUE && !firstCreate)
         read["userSync"] = true;
-    auto reply = Request(read, task);
+    auto reply = Request(std::move(read), task);
     if (firstCreate && !reply.contains("blueprintPaths"))
         throw std::runtime_error("当前 UE 插件不支持创建车辆蓝图，请更新 UE 插件。");
     if (firstCreate && !reply.value("empty", false))
@@ -1228,7 +1437,7 @@ void WyBridgeClient::Sync(const std::vector<std::string>& ids, bool toUE, const 
         if (const auto* root = Lookup(local, "Root"))
             request["skeleton"] = *root;
         task.report(L"正在写入 UE 资源…");
-        Request(request, task, true);
+        Request(std::move(request), task, true);
     }
     else
     {
@@ -1285,4 +1494,40 @@ void WyBridgeClient::BuildCollider(const WyColliderBuildSettings& settings, cons
         afterDirty_.insert("BodyCollider");
     else
         compared_ = false;
+}
+
+WyHullCollapseResult WyBridgeClient::CollapseSelectedMeshes(const Json& selection, const WyBridgeTask& task)
+{
+    task.report(L"正在读取 Max 中选中的网格…");
+    auto input = WyReadSelectedHullInputs(selection, task.onMain);
+    WyHullCollapseResult result{0, std::move(input.errors)};
+    if (input.items.empty())
+    {
+        if (result.errors.empty())
+            throw std::runtime_error("请先在 Max 场景中选择需要塌陷的网格。");
+        return result;
+    }
+    Connect(task);
+    if (!hello_.value("collapseHulls", false))
+        throw std::runtime_error("当前 UE 插件不支持塌陷所选网格，请更新 UE 插件。");
+    task.report(L"正在由 UE 为每个网格生成凸包…");
+    std::set<std::string> expected;
+    for (const auto& item : input.items)
+        expected.insert(item.at("id").get<std::string>());
+    Json request = {{"op", "collapseHulls"}};
+    request["items"] = std::move(input.items);
+    const auto reply = Request(std::move(request), task);
+    const auto entries = reply.find("items");
+    if (entries == reply.end() || !entries->is_array() || entries->size() != expected.size())
+        throw std::runtime_error("UE 返回的碰撞体数量与所选网格不匹配。");
+    for (const auto& entry : *entries)
+    {
+        if (!entry.is_object() || !entry.contains("id") || !entry.at("id").is_string() ||
+            !expected.erase(entry.at("id").get_ref<const std::string&>()))
+            throw std::runtime_error("UE 返回的碰撞体与所选对象不匹配。");
+    }
+    task.checkpoint();
+    task.report(L"正在用凸包替换 Max 中的原网格…");
+    result.replaced = WyReplaceSelectedWithHulls(input.state, *entries, task.writeOnMain, result.errors);
+    return result;
 }

@@ -8,6 +8,7 @@
 namespace
 {
 constexpr wchar_t ProgressClass[] = L"WyVehicleAssetBridge.Progress";
+HINSTANCE TaskModule = nullptr;
 constexpr UINT RunSceneCall = WM_APP + 1, UpdateProgress = WM_APP + 2, TaskFinished = WM_APP + 3;
 int Scale(HWND window, int value)
 {
@@ -27,6 +28,7 @@ void WyMaxTaskRunner::Register(HINSTANCE module)
     wc.lpszClassName = ProgressClass;
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
         throw std::runtime_error("无法注册进度窗口。");
+    TaskModule = module;
 }
 void WyMaxTaskRunner::Unregister(HINSTANCE module) { UnregisterClassW(ProgressClass, module); }
 WyMaxTaskRunner::~WyMaxTaskRunner() { Stop(); }
@@ -42,10 +44,12 @@ void WyMaxTaskRunner::Start(HWND owner, HWND host, const std::wstring& title,
     progressPosted_ = false;
     marquee_ = false;
     done_ = total_ = 0;
+    queuePosition_ = 0;
+    waitCancelRequested_ = false;
     phase_ = displayedPhase_ = L"正在准备…";
     error_.clear();
     complete_ = std::move(complete);
-    const HINSTANCE module = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(owner, GWLP_HINSTANCE));
+    const HINSTANCE module = TaskModule;
     if (showProgress)
     {
         RECT ownerRect{};
@@ -81,6 +85,32 @@ void WyMaxTaskRunner::Start(HWND owner, HWND host, const std::wstring& title,
                 task.checkpoint = [this] { Check(); };
                 task.onMain = [this](std::function<nlohmann::json()> call) { return OnMain(std::move(call), false); };
                 task.writeOnMain = [this](std::function<nlohmann::json()> call) { return OnMain(std::move(call), true); };
+                task.waitingForTurn = [this](int position)
+                {
+                    Check();
+                    std::lock_guard guard(mutex_);
+                    if (queuePosition_ != position && !waitCancelRequested_)
+                    {
+                        queuePosition_ = position;
+                        if (showProgress_) PostProgress();
+                    }
+                };
+                task.waitCancelled = [this]
+                {
+                    std::lock_guard guard(mutex_);
+                    return waitCancelRequested_;
+                };
+                task.leaveWaiting = [this]
+                {
+                    std::lock_guard guard(mutex_);
+                    if (waitCancelRequested_) return false;
+                    if (queuePosition_)
+                    {
+                        queuePosition_ = 0;
+                        if (showProgress_) PostProgress();
+                    }
+                    return true;
+                };
                 task.report = [this](const wchar_t* phase)
                 {
                     Check();
@@ -174,13 +204,24 @@ void WyMaxTaskRunner::PostProgress()
 void WyMaxTaskRunner::ShowProgress()
 {
     std::size_t done, total;
+    int position;
+    bool cancelling;
     {
         std::lock_guard guard(mutex_);
         displayedPhase_ = phase_;
         done = done_;
         total = total_;
+        position = queuePosition_;
+        cancelling = waitCancelRequested_;
         progressPosted_ = false;
     }
+    if (position > 0)
+    {
+        displayedPhase_ = cancelling ? L"正在取消排队…" : L"等待 UE 执行，队列第 " + std::to_wstring(position) + L" 位";
+        total = 0;
+    }
+    ShowWindow(cancelWait_, position > 0 ? SW_SHOWNA : SW_HIDE);
+    EnableWindow(cancelWait_, !cancelling);
     if (marquee_ != (total == 0))
     {
         marquee_ = total == 0;
@@ -201,10 +242,13 @@ void WyMaxTaskRunner::Layout()
     GetClientRect(dialog_, &area);
     const int pad = Scale(dialog_, 15);
     MoveWindow(bar_, pad, Scale(dialog_, 39), (std::max)(1L, area.right - 2 * pad), Scale(dialog_, 12), TRUE);
+    const int buttonWidth = Scale(dialog_, 66);
+    MoveWindow(cancelWait_, area.right - pad - buttonWidth, Scale(dialog_, 6), buttonWidth, Scale(dialog_, 26), TRUE);
     if (font_)
         DeleteObject(font_);
     font_ = CreateFontW(-Scale(dialog_, 14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+    SendMessageW(cancelWait_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
 }
 void WyMaxTaskRunner::RestoreHost()
 {
@@ -262,7 +306,9 @@ LRESULT CALLBACK WyMaxTaskRunner::WindowProc(HWND window, UINT message, WPARAM w
             return 0;
         runner->bar_ = CreateWindowExW(0, PROGRESS_CLASSW, nullptr, WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 0, 0, 0, 0,
                                        window, nullptr, reinterpret_cast<CREATESTRUCTW*>(lParam)->hInstance, nullptr);
-        if (!runner->bar_)
+        runner->cancelWait_ = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0,
+                                               window, nullptr, reinterpret_cast<CREATESTRUCTW*>(lParam)->hInstance, nullptr);
+        if (!runner->bar_ || !runner->cancelWait_)
             return -1;
         SendMessageW(runner->bar_, PBM_SETRANGE32, 0, 1000);
         runner->Layout();
@@ -289,6 +335,8 @@ LRESULT CALLBACK WyMaxTaskRunner::WindowProc(HWND window, UINT message, WPARAM w
         FillRect(dc, &area, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
         area.left += Scale(window, 15);
         area.right -= Scale(window, 15);
+        if (IsWindowVisible(runner->cancelWait_))
+            area.right -= Scale(window, 76);
         area.top += Scale(window, 6);
         area.bottom = area.top + Scale(window, 28);
         auto old = SelectObject(dc, runner->font_);
@@ -310,6 +358,20 @@ LRESULT CALLBACK WyMaxTaskRunner::WindowProc(HWND window, UINT message, WPARAM w
     case UpdateProgress:
         runner->ShowProgress();
         return 0;
+    case WM_COMMAND:
+        if (lParam && reinterpret_cast<HWND>(lParam) == runner->cancelWait_ && HIWORD(wParam) == BN_CLICKED)
+        {
+            // Race the worker's grant under the same lock. Once granted, even
+            // a click posted against the old button cannot cancel execution.
+            std::lock_guard guard(runner->mutex_);
+            if (runner->queuePosition_ > 0 && !runner->waitCancelRequested_)
+            {
+                runner->waitCancelRequested_ = true;
+                runner->PostProgress();
+            }
+            return 0;
+        }
+        break;
     case TaskFinished:
         runner->Finish();
         return 0;
@@ -323,7 +385,7 @@ LRESULT CALLBACK WyMaxTaskRunner::WindowProc(HWND window, UINT message, WPARAM w
         if (runner->font_)
             DeleteObject(runner->font_);
         runner->font_ = nullptr;
-        runner->dialog_ = runner->bar_ = nullptr;
+        runner->dialog_ = runner->bar_ = runner->cancelWait_ = nullptr;
         return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);

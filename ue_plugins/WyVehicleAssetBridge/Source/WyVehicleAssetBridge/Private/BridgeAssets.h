@@ -19,6 +19,8 @@ inline bool WyHullFaceNormal(const FVector& A, const FVector& B, const FVector& 
 // in the editor undo transaction; packages are deliberately not saved here.
 TSharedPtr<FJsonObject> WyHandleAssets(const TSharedPtr<FJsonObject> &Request);
 TSharedPtr<FJsonObject> WyBuildVehicleHulls(const TSharedPtr<FJsonObject> &Request);
+// Pure geometry in the caller's local centimetre frame. No editor objects or asset cache access.
+TSharedPtr<FJsonObject> WyCollapseHulls(const TSharedPtr<FJsonObject>& Request);
 
 inline constexpr TCHAR WyHullPrefix[] = TEXT("BodyCollider/");
 inline bool WyIsHullId(const FString& Id)

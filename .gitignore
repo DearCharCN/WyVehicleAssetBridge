@@ -4,6 +4,7 @@
 **/Binaries/
 **/Intermediate/
 **/Saved/
+__pycache__/
 .vs/
 .idea/
 .vscode/

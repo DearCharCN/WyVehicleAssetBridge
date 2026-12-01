@@ -2,7 +2,9 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Async/Async.h"
 #include "Containers/Ticker.h"
+#include "Containers/Queue.h"
 #include "Dom/JsonObject.h"
+#include "HAL/Event.h"
 #include "HAL/FileManager.h"
 #include "IPAddress.h"
 #include "Misc/App.h"
@@ -16,6 +18,8 @@
 #include "Sockets.h"
 #include "BridgeAssets.h"
 #include "BridgeItemCache.h"
+#include "BridgeConnectionStatus.h"
+#include "BridgeTaskQueue.h"
 #include "SVehicleTexturePanel.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Framework/Docking/TabManager.h"
@@ -30,6 +34,8 @@ using FObject = TSharedPtr<FJsonObject>;
 constexpr int32 DefaultPort = 51976;
 constexpr int32 MaxFrame = 256 * 1024 * 1024;
 constexpr int32 TickBudget = 4 * 1024 * 1024;
+constexpr int32 HeartbeatInterval = 3;
+constexpr int32 HeartbeatTimeout = 15;
 
 FText VehicleToolsTitle()
 {
@@ -100,8 +106,13 @@ FObject Hello()
     FObject Result = Reply();
     Result->SetStringField(TEXT("service"), TEXT("WyVehicleAssetBridge"));
     Result->SetNumberField(TEXT("protocol"), 1);
+    Result->SetBoolField(TEXT("multiClient"), true);
+    Result->SetBoolField(TEXT("taskQueue"), true);
+    Result->SetNumberField(TEXT("heartbeatSeconds"), HeartbeatInterval);
+    Result->SetNumberField(TEXT("heartbeatTimeoutSeconds"), HeartbeatTimeout);
     Result->SetBoolField(TEXT("itemSync"), true);
     Result->SetBoolField(TEXT("hullItemSync"), true);
+    Result->SetBoolField(TEXT("collapseHulls"), true);
     Result->SetBoolField(TEXT("meshMaterialSlots"), true);
     Result->SetBoolField(TEXT("vehicleMaterialNames"), true);
     Result->SetStringField(TEXT("project"), FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()));
@@ -427,126 +438,276 @@ TArray<uint8> EncodeFrame(const FObject& Result)
     return Frame;
 }
 
+// A Max connection has one ordered request/reply stream. Its IO worker owns all
+// frame buffers; UE objects and the per-client item cache stay on the game thread.
 struct FPeer
 {
-    FSocket* Socket = nullptr;
+    const uint64 Id;
+    FSocket* const Socket;
+    ISocketSubsystem& Subsystem;
+    FWyBridgeTaskQueue& Tasks;
+    TAtomic<bool>& PeersDirty;
     TUniquePtr<FWyItemCache> Cache;
-    TArray<uint8> Input, Output;
-    TFuture<TArray<uint8>> Encoding;
-    int32 FrameBytes = 0, Sent = 0;
-    double LastIO = FPlatformTime::Seconds();
-    bool HasRequest = false;
-    void Respond()
+    TFuture<void> Worker;
+    TQueue<FObject> Requests, Replies;
+    FEventRef ReplyReady{EEventMode::AutoReset};
+
+    mutable FCriticalSection Mutex;
+    uint32 ProcessId = 0;
+    FString VehicleName;
+    TAtomic<bool> Closing{false};
+    bool Executing = false;
+    bool Handshook = false; // IO thread only
+
+    FPeer(uint64 InId, FSocket* InSocket, ISocketSubsystem& InSubsystem,
+          FWyBridgeTaskQueue& InTasks, TAtomic<bool>& InPeersDirty)
+        : Id(InId), Socket(InSocket), Subsystem(InSubsystem), Tasks(InTasks), PeersDirty(InPeersDirty)
     {
-        FObject Request, Result;
-        FString Op;
-        // A large mesh payload can spend noticeable time in JSON decoding before its op is known.
-        // Keep one dialog for the request, including the optimistic read and response encoding.
-        TOptional<FScopedSlowTask> Progress;
-        if (FrameBytes >= TickBudget)
-        {
-            Progress.Emplace(10.f, NSLOCTEXT("WyVehicleAssetBridge", "DecodeRequest", "正在解析 Max 发来的数据"));
-            Progress->MakeDialog(false, true);
-            Progress->EnterProgressFrame(1.f);
-        }
-        FUTF8ToTCHAR Text(reinterpret_cast<const ANSICHAR*>(Input.GetData() + 4), FrameBytes);
-        auto Reader = TJsonReaderFactory<>::Create(FString(Text.Length(), Text.Get()));
-        if (FJsonSerializer::Deserialize(Reader, Request) && Request.IsValid())
-        {
-            if (Request->TryGetStringField(TEXT("op"), Op))
-            {
-                bool bUserSync = false;
-                if (Request->TryGetBoolField(TEXT("userSync"), bUserSync) && bUserSync &&
-                    (Op == TEXT("write") || Op == TEXT("readItems") || Op == TEXT("read")))
-                    ActivateEditor();
-                const FText Title = RequestProgressTitle(Request, Op);
-                if (!Title.IsEmpty() && !Progress.IsSet())
-                {
-                    Progress.Emplace(9.f, Title);
-                    Progress->MakeDialog(false, true);
-                }
-                if (Progress.IsSet())
-                    Progress->EnterProgressFrame(8.f, Title);
-                Result = Dispatch(Request, Op, Cache);
-            }
-            else
-                Result = Reply(TEXT("缺少操作名称"));
-        }
-        if (!Result.IsValid())
-            Result = Reply(TEXT("无效的桥接请求或响应"));
-        if (Progress.IsSet())
-            Progress->EnterProgressFrame(1.f, NSLOCTEXT("WyVehicleAssetBridge", "PrepareMaxReply", "正在打包返回 Max 的数据"));
-        const FValues* Deltas;
-        if (Op == TEXT("changes") && Result->TryGetArrayField(TEXT("items"), Deltas) && !Deltas->IsEmpty())
-            Encoding = Async(EAsyncExecution::ThreadPool, [Snapshot = MoveTemp(Result)] { return EncodeFrame(Snapshot); });
-        else
-            Output = EncodeFrame(Result);
-        Input.Empty();
-        FrameBytes = 0;
-        Sent = 0;
-        LastIO = FPlatformTime::Seconds();
-        HasRequest = true;
-        if (Progress.IsSet())
-            Progress->EnterProgressFrame(0.f, NSLOCTEXT("WyVehicleAssetBridge", "MaxReplyReady", "已准备好返回 Max 的数据"));
     }
-    bool Pump(ISocketSubsystem& Subsystem)
+
+    void Start()
     {
-        if (Encoding.IsValid())
+        Worker = Async(EAsyncExecution::Thread, [this] { Run(); Close(); });
+    }
+
+    ~FPeer()
+    {
+        Close();
+        if (Worker.IsValid()) Worker.Wait();
+        Socket->Close();
+        Subsystem.DestroySocket(Socket);
+    }
+
+    void Close()
+    {
+        FScopeLock Lock(&Mutex);
+        if (Closing.Exchange(true)) return;
+        Socket->Shutdown(ESocketShutdownMode::ReadWrite);
+        ReplyReady->Trigger();
+        if (!Executing) Tasks.RemoveSession(Id);
+        PeersDirty.Store(true);
+    }
+
+    TOptional<FWyMaxPeerInfo> Info() const
+    {
+        FScopeLock Lock(&Mutex);
+        if (!ProcessId || Closing.Load()) return {};
+        return FWyMaxPeerInfo{Id, ProcessId, VehicleName};
+    }
+
+    bool BeginExecution(const FObject& Request, const FString& Op)
+    {
+        FScopeLock Lock(&Mutex);
+        if (Closing.Load() || !Tasks.TryBeginExecution(Id, Op, Request, ProcessId != 0)) return false;
+        Executing = true;
+        return true;
+    }
+
+    void EndExecution()
+    {
+        FScopeLock Lock(&Mutex);
+        Executing = false;
+        Tasks.EndExecution(Id);
+        // A disconnect cannot cancel a UE transaction already executing on the game thread.
+        if (Closing.Load()) Tasks.RemoveSession(Id);
+    }
+
+    void Tick()
+    {
+        if (Closing.Load()) return;
+        if (Cache) Cache->Tick(FPlatformTime::Seconds() + 0.002);
+        FObject Request;
+        if (!Requests.Dequeue(Request)) return;
+        const FString Op = Request->GetStringField(TEXT("op"));
+        FObject Result;
+        if (BeginExecution(Request, Op))
         {
-            if (!Encoding.IsReady())
-                return true;
-            Output = Encoding.Consume();
-            LastIO = FPlatformTime::Seconds();
+            bool UserSync = false;
+            if (Request->TryGetBoolField(TEXT("userSync"), UserSync) && UserSync &&
+                (Op == TEXT("write") || Op == TEXT("readItems") || Op == TEXT("read")))
+                ActivateEditor();
+
+            const FText Title = RequestProgressTitle(Request, Op);
+            TOptional<FScopedSlowTask> Progress;
+            if (!Title.IsEmpty())
+            {
+                Progress.Emplace(1.f, Title);
+                Progress->MakeDialog(false, true);
+                Progress->EnterProgressFrame(1.f);
+            }
+            Result = Dispatch(Request, Op, Cache);
+            EndExecution();
         }
-        if ((!HasRequest || !Input.IsEmpty() || !Output.IsEmpty()) && FPlatformTime::Seconds() - LastIO > 300)
-            return false;
-        if (!Output.IsEmpty())
+        else
+            Result = Reply(TEXT("当前任务未取得执行权。"));
+        Replies.Enqueue(Result ? MoveTemp(Result) : Reply(TEXT("无效的桥接响应")));
+        ReplyReady->Trigger();
+    }
+
+    bool ReadBytes(uint8* Data, int32 Size, double& LastIO, bool Idle)
+    {
+        while (Size > 0 && !Closing.Load())
         {
             int32 Count = 0;
-            if (!Socket->Send(Output.GetData() + Sent, FMath::Min(TickBudget, Output.Num() - Sent), Count))
-                return Subsystem.GetLastErrorCode() == SE_EWOULDBLOCK;
+            if (!Socket->Recv(Data, FMath::Min(Size, 65536), Count)) return false;
+            if (Count > 0)
+            {
+                Data += Count;
+                Size -= Count;
+                LastIO = FPlatformTime::Seconds();
+                Idle = false;
+                continue;
+            }
+            // Legacy clients have no heartbeat. New Max clients send a ping on an idle
+            // connection and streaming transfers prove liveness with each chunk.
+            if ((!Idle || !Handshook || ProcessId) &&
+                FPlatformTime::Seconds() - LastIO > (ProcessId || !Handshook ? HeartbeatTimeout : 300.0))
+                return false;
+            Socket->Wait(ESocketWaitConditions::WaitForRead, FTimespan::FromMilliseconds(50));
+        }
+        return !Closing.Load();
+    }
+
+    bool SendFrame(const FObject& Result)
+    {
+        const TArray<uint8> Frame = EncodeFrame(Result);
+        int32 Sent = 0;
+        double LastIO = FPlatformTime::Seconds();
+        while (Sent < Frame.Num() && !Closing.Load())
+        {
+            int32 Count = 0;
+            if (!Socket->Send(Frame.GetData() + Sent, FMath::Min(TickBudget, Frame.Num() - Sent), Count) &&
+                Subsystem.GetLastErrorCode() != SE_EWOULDBLOCK) return false;
             if (Count > 0)
             {
                 Sent += Count;
                 LastIO = FPlatformTime::Seconds();
             }
-            if (Sent == Output.Num())
+            else
             {
-                Output.Empty();
-                Sent = 0;
+                if (FPlatformTime::Seconds() - LastIO > 300.0) return false;
+                Socket->Wait(ESocketWaitConditions::WaitForWrite, FTimespan::FromMilliseconds(50));
             }
-            return true;
         }
-        int32 Budget = TickBudget;
-        while (Budget > 0)
+        return !Closing.Load();
+    }
+
+    FObject OnGameThread(const FObject& Request)
+    {
+        Requests.Enqueue(Request);
+        FObject Result;
+        while (!Closing.Load())
         {
-            int32 Wanted = FrameBytes == 0 ? 4 : FrameBytes + 4;
-            int32 Old = Input.Num(), Count = 0;
-            int32 Amount = FMath::Min3(Wanted - Old, Budget, 65536);
-            Input.AddUninitialized(Amount);
-            bool Success = Socket->Recv(Input.GetData() + Old, Amount, Count);
-            Input.SetNum(Old + FMath::Max(0, Count), EAllowShrinking::No);
-            // UE stream Recv reports would-block as success with zero bytes.
-            if (!Success)
-                return false;
-            if (Count == 0)
-                return true;
-            Budget -= Count;
-            LastIO = FPlatformTime::Seconds();
-            if (Input.Num() < Wanted)
-                continue;
-            if (FrameBytes)
-            {
-                Respond();
-                break;
-            }
-            const uint32 Length =
-                (uint32(Input[0]) << 24) | (uint32(Input[1]) << 16) | (uint32(Input[2]) << 8) | uint32(Input[3]);
-            if (!Length || Length > MaxFrame)
-                return false;
-            FrameBytes = int32(Length);
+            if (Replies.Dequeue(Result)) return Result;
+            // A peer may exit while UE is busy processing another client's request.
+            uint8 Byte = 0;
+            int32 Count = 0;
+            if (!Socket->Recv(&Byte, 1, Count, ESocketReceiveFlags::Peek)) break;
+            ReplyReady->Wait(50);
         }
+        return {};
+    }
+
+    bool ParseName(const FObject& Request, FString& Name) const
+    {
+        if (!Request->TryGetStringField(TEXT("vehicleName"), Name) || Name.Len() > 128) return false;
+        for (const TCHAR C : Name)
+            if (FChar::IsControl(C)) return false;
         return true;
+    }
+
+    void UpdateIdentity(uint32 Pid, const FString* Name)
+    {
+        FScopeLock Lock(&Mutex);
+        if (Closing.Load()) return;
+        if (ProcessId != Pid || (Name && VehicleName != *Name))
+        {
+            ProcessId = Pid;
+            if (Name) VehicleName = *Name;
+            PeersDirty.Store(true);
+        }
+    }
+
+    FObject Handle(const FObject& Request, const FString& Op)
+    {
+        if (Op == TEXT("hello"))
+        {
+            uint32 Pid = ProcessId;
+            FString Name;
+            const bool HasName = Request->HasField(TEXT("vehicleName"));
+            if (Request->HasField(TEXT("maxPid")))
+            {
+                double Number = 0;
+                if (!Request->HasTypedField<EJson::Number>(TEXT("maxPid")) ||
+                    !Request->TryGetNumberField(TEXT("maxPid"), Number) || !(Number >= 1 && Number <= MAX_uint32) ||
+                    double(uint32(Number)) != Number || (ProcessId && ProcessId != uint32(Number)))
+                    return Reply(TEXT("Max 进程标识无效。"));
+                Pid = uint32(Number);
+            }
+            if (HasName && !ParseName(Request, Name)) return Reply(TEXT("载具名称无效。"));
+            auto Result = OnGameThread(Request);
+            if (Result && Result->GetBoolField(TEXT("ok")))
+            {
+                Handshook = true;
+                UpdateIdentity(Pid, HasName ? &Name : nullptr);
+            }
+            return Result;
+        }
+        if (Op == TEXT("ping") || Op == TEXT("sessionInfo"))
+        {
+            if (!Handshook) return Reply(TEXT("请先连接望月载具工具。"));
+            FString Name;
+            if (Request->HasField(TEXT("vehicleName")))
+            {
+                if (!ParseName(Request, Name)) return Reply(TEXT("载具名称无效。"));
+                UpdateIdentity(ProcessId, &Name);
+            }
+            return Reply();
+        }
+        if (Op == TEXT("disconnect")) return Reply();
+        {
+            FScopeLock Lock(&Mutex);
+            if (Closing.Load()) return {};
+            if (!ProcessId && (Op == TEXT("beginTask") || Op == TEXT("taskStatus") || Op == TEXT("startTask") ||
+                Op == TEXT("cancelTask") || Op == TEXT("endTask")))
+                return Reply(TEXT("请先注册 Max 进程。"));
+            if (auto Result = Tasks.Control(Id, Op, Request)) return Result;
+        }
+        if (Op == TEXT("collapseHulls"))
+        {
+            // Pure geometry, independent of UE objects and other clients' IO.
+            if (!BeginExecution(Request, Op)) return Reply(TEXT("当前任务未取得执行权。"));
+            auto Result = WyCollapseHulls(Request);
+            EndExecution();
+            return Result;
+        }
+        return OnGameThread(Request);
+    }
+
+    void Run()
+    {
+        while (!Closing.Load())
+        {
+            uint8 Header[4];
+            double LastIO = FPlatformTime::Seconds();
+            if (!ReadBytes(Header, 4, LastIO, true)) break;
+            const uint32 Length = (uint32(Header[0]) << 24) | (uint32(Header[1]) << 16) |
+                                  (uint32(Header[2]) << 8) | uint32(Header[3]);
+            if (!Length || Length > MaxFrame) break;
+            FObject Request;
+            {
+                TArray<uint8> Input;
+                Input.SetNumUninitialized(Length);
+                if (!ReadBytes(Input.GetData(), Input.Num(), LastIO, false)) break;
+                FUTF8ToTCHAR Text(reinterpret_cast<const ANSICHAR*>(Input.GetData()), Input.Num());
+                auto Reader = TJsonReaderFactory<>::Create(FString(Text.Length(), Text.Get()));
+                FJsonSerializer::Deserialize(Reader, Request);
+            }
+            FString Op;
+            FObject Result = Request && Request->TryGetStringField(TEXT("op"), Op)
+                ? Handle(Request, Op) : Reply(TEXT("无效的桥接请求。"));
+            if (!Result || !SendFrame(Result) || Op == TEXT("disconnect")) break;
+        }
     }
 };
 } // namespace
@@ -555,7 +716,12 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
 {
     ISocketSubsystem* Subsystem = nullptr;
     FSocket* Listener = nullptr;
-    TArray<FPeer> Peers;
+    FWyBridgeTaskQueue Tasks;
+    FWyConnectionStatus ConnectionStatus;
+    TAtomic<bool> PeersDirty{false};
+    TArray<TUniquePtr<FPeer>> Peers;
+    uint64 NextSessionId = 0;
+    bool bPumping = false;
     FTSTicker::FDelegateHandle Ticker;
     bool bRegisteredEditorTools = false;
     TWeakPtr<SWindow> ToolsWindow;
@@ -585,6 +751,7 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
     void RegisterToolsMenu()
     {
         FToolMenuOwnerScoped Owner(this);
+        ConnectionStatus.Register();
         UToolMenu* ToolsMenu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Tools");
         ToolsMenu->FindOrAddSection("WyVehicleTools").AddMenuEntry(
             "WyVehicleAssetBridge.OpenVehicleTools", VehicleToolsTitle(),
@@ -600,30 +767,67 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
             Socket = nullptr;
         }
     }
-    bool Tick(float)
+    void RefreshStatus()
     {
-        bool Pending = false;
-        if (Listener->HasPendingConnection(Pending) && Pending)
-        {
-            FSocket* Socket = Listener->Accept(TEXT("WyVehicleAssetBridge client"));
-            if (Socket && Peers.Num() < 4 && Socket->SetNonBlocking(true))
-            {
-                Socket->SetNoDelay(true);
-                Peers.AddDefaulted_GetRef().Socket = Socket;
-            }
-            else
-                Close(Socket);
-        }
+        if (!PeersDirty.Exchange(false)) return;
+        TArray<FWyMaxPeerInfo> List;
+        TSet<uint32> Listed;
+        // The latest successful connection from a process replaces its previous transport.
         for (int32 I = Peers.Num() - 1; I >= 0; --I)
         {
-            if (Peers[I].Cache)
-                Peers[I].Cache->Tick(FPlatformTime::Seconds() + 0.002);
-            if (!Peers[I].Pump(*Subsystem))
+            if (auto Client = Peers[I]->Info())
             {
-                Close(Peers[I].Socket);
-                Peers.RemoveAtSwap(I);
+                if (Listed.Contains(Client->ProcessId))
+                    Peers[I]->Close();
+                else
+                {
+                    Listed.Add(Client->ProcessId);
+                    List.Add(MoveTemp(*Client));
+                }
             }
         }
+        List.Sort([](const auto& A, const auto& B) { return A.SessionId < B.SessionId; });
+        ConnectionStatus.SetPeers(List);
+    }
+
+    void DisconnectClient(uint64 SessionId)
+    {
+        for (auto& Peer : Peers)
+            if (Peer->Id == SessionId)
+            {
+                Peer->Close();
+                RefreshStatus();
+                return;
+            }
+    }
+
+    bool Tick(float)
+    {
+        if (bPumping) return true;
+        TGuardValue<bool> Guard(bPumping, true);
+        bool Pending = false;
+        while (Listener->HasPendingConnection(Pending) && Pending)
+        {
+            FSocket* Socket = Listener->Accept(TEXT("WyVehicleAssetBridge client"));
+            if (!Socket) break;
+            if (!Socket->SetNonBlocking(true))
+            {
+                Close(Socket);
+                continue;
+            }
+            Socket->SetNoDelay(true);
+            auto Peer = MakeUnique<FPeer>(++NextSessionId, Socket, *Subsystem, Tasks, PeersDirty);
+            Peer->Start();
+            Peers.Add(MoveTemp(Peer));
+        }
+        RefreshStatus();
+        for (int32 I = Peers.Num() - 1; I >= 0; --I)
+        {
+            auto& Peer = Peers[I];
+            if (Peer->Worker.IsReady()) Peers.RemoveAt(I);
+            else Peer->Tick();
+        }
+        RefreshStatus();
         return true;
     }
 
@@ -634,6 +838,7 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
             return;
         if (!IsRunningCommandlet() && FSlateApplication::IsInitialized())
         {
+            ConnectionStatus.Disconnect = [this](uint64 SessionId) { DisconnectClient(SessionId); };
             UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FWyVehicleAssetBridgeModule::RegisterToolsMenu));
             bRegisteredEditorTools = true;
         }
@@ -647,7 +852,7 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
         Local->SetIp(TEXT("127.0.0.1"), Valid);
         Local->SetPort(Port);
         Listener = Subsystem->CreateSocket(NAME_Stream, TEXT("WyVehicleAssetBridge"), Local->GetProtocolType());
-        if (!Listener || !Valid || !Listener->SetNonBlocking(true) || !Listener->Bind(*Local) || !Listener->Listen(4))
+        if (!Listener || !Valid || !Listener->SetNonBlocking(true) || !Listener->Bind(*Local) || !Listener->Listen(32))
         {
             Close(Listener);
             UE_LOG(LogWyVehicleBridge, Error, TEXT("Cannot listen on 127.0.0.1:%d"), Port);
@@ -658,6 +863,8 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
     }
     void ShutdownModule() override
     {
+        for (const auto& Peer : Peers) Peer->Close();
+        ConnectionStatus.Shutdown();
         if (bRegisteredEditorTools)
         {
             UToolMenus::UnRegisterStartupCallback(this);
@@ -667,11 +874,6 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
         }
         if (Ticker.IsValid())
             FTSTicker::GetCoreTicker().RemoveTicker(Ticker);
-        for (FPeer& Peer : Peers)
-        {
-            Close(Peer.Socket);
-            if (Peer.Encoding.IsValid()) Peer.Encoding.Wait();
-        }
         Peers.Empty();
         FWyItemCache::FinishBackgroundWork();
         Close(Listener);

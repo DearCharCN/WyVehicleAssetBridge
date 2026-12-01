@@ -71,10 +71,24 @@ struct WyColliderBuildSettings
 WyColliderBuildSettings WyReadColliderBuildSettings();
 void WyWriteScene(const nlohmann::json &items, const WySceneCall &commit, const WyColliderBuildSettings *buildSettings = nullptr);
 void WySetVehicleFields(const nlohmann::json &fields);
+std::string WyReadVehicleName();
 // Geometry-only input for hull generation; does not require metadata or Skin.
 nlohmann::json WyReadColliderInput();
 nlohmann::json WyReadColliderInput(const WySceneCall &onMain, nlohmann::json *worldZ = nullptr);
 bool WyHasColliderMeshes();
+
+// Capture the selection on the main thread at the time the menu command is invoked.
+// Selection and state identify this Max scene and must stay off the wire.
+struct WySelectedHullInput
+{
+    nlohmann::json items = nlohmann::json::array();
+    nlohmann::json state = nlohmann::json::object();
+    std::vector<std::string> errors;
+};
+nlohmann::json WySelectedHullNodes();
+WySelectedHullInput WyReadSelectedHullInputs(const nlohmann::json &selection, const WySceneCall &onMain);
+std::size_t WyReplaceSelectedWithHulls(const nlohmann::json &state, const nlohmann::json &results,
+                                      const WySceneCall &onMain, std::vector<std::string> &errors);
 
 // Centimetres per Max system unit when there is geometry to preview.
 std::optional<double> WyColliderPreviewUnitScale(int time);

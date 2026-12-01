@@ -5,6 +5,7 @@
 #define NOMINMAX
 #endif
 #include "MaxPanel.h"
+#include "MaxConnectionBar.h"
 #include "MaxTask.h"
 #include "BridgeClient.h"
 #include "MaxColliderPreview.h"
@@ -14,10 +15,13 @@
 #include <windowsx.h>
 #include <max.h>
 #include <actiontable.h>
+#include <triobj.h>
 #include <custcont.h>
 #include <notify.h>
 #include <CUI/ICuiMenuManager.h>
 #include <CUI/ICuiMenu.h>
+#include <CUI/ICuiQuadMenu.h>
+#include <CUI/ICuiQuadMenuManager.h>
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -29,6 +33,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace WyVehicleAssetBridgeUI
@@ -40,11 +45,13 @@ constexpr wchar_t PanelClass[] = L"WyVehicleAssetBridge.NativePanel";
 constexpr wchar_t ColliderClass[] = L"WyVehicleAssetBridge.ColliderDialog";
 constexpr UINT RefreshMessage = WM_APP + 0x41;
 constexpr UINT_PTR PollTimer = 0x5759;
-enum class ConnectionRequest { None, Check, Reconnect };
+enum class ConnectionRequest { None, Check };
+enum class OutlineUpdate { Full, SelectedItems, WatchSceneEdits };
 constexpr UINT CheckPointerExit = WM_APP + 0x42;
 constexpr UINT_PTR ListSubclassId = 0x57595641;
 constexpr ActionTableId ActionTableIdentifier = 0x681c4bd3;
 constexpr int ShowActionId = 1;
+constexpr int CollapseActionId = 2;
 constexpr const wchar_t* FilterLabels[] = {L"全部状态", L"有差异", L"任一端缺少", L"待匹配"};
 constexpr const wchar_t* ColliderModes[] = {L"整体凸包", L"上下凸包"};
 struct CellButtonColors
@@ -56,6 +63,7 @@ constexpr CellButtonColors MaxToUEColors{RGB(51, 95, 207), RGB(255, 255, 255)};
 constexpr CellButtonColors UEToMaxColors{RGB(255, 149, 71), RGB(32, 26, 21)};
 const MaxSDK::MaxGuid MenuIdentifier("b4822673-0682-4acd-a512-ed4a4599d5d5");
 const MaxSDK::MaxGuid MenuItemIdentifier("b66dfeb9-fc04-4dbb-b7be-00af0ec3ed67");
+const MaxSDK::MaxGuid CollapseQuadItemIdentifier("8b3cd02f-f458-42e3-bfbe-b910d3029c9e");
 enum Control : int
 {
     Reconnect = 2101,
@@ -76,6 +84,7 @@ enum Control : int
     BatchToUE,
     BatchToMax,
     ProjectPath,
+    DisconnectButton,
     ColliderMode = 3101,
     ColliderHeight,
     ColliderGenerate,
@@ -117,6 +126,7 @@ HINSTANCE Module = nullptr;
 bool Initialized = false;
 ActionTable* RegisteredActions = nullptr;
 ActionItem* RegisteredAction = nullptr;
+ActionItem* RegisteredCollapseAction = nullptr;
 ActionCallback RegisteredCallback;
 
 std::wstring Wide(const std::string& value)
@@ -213,6 +223,11 @@ class Panel final
 {
   public:
     ~Panel();
+    void StartService();
+    void ReconnectService();
+    void DisconnectService();
+    bool CanCollapseSelection() const { return connected_ && !busy_ && !sceneChanging_; }
+    void CollapseSelection();
     void Show();
     void Destroy();
     void SceneChanging();
@@ -226,6 +241,10 @@ class Panel final
     std::set<std::string> dirtyLocal_;
     std::function<void()> queuedAction_;
     bool refreshAfterCancel_ = false, sceneChanging_ = false;
+    HWND serviceWindow_ = nullptr;
+    bool openingSession_ = false, reconnectPending_ = false, outlineRefreshPending_ = false;
+    bool discardCompletion_ = false;
+    ULONGLONG nextConnectionAttempt_ = 0;
     HWND window_ = nullptr, colliderWindow_ = nullptr;
     HWND connection_ = nullptr, reconnect_ = nullptr, projectPath_ = nullptr;
     HWND type_ = nullptr, name_ = nullptr, variant_ = nullptr, target_ = nullptr;
@@ -261,6 +280,7 @@ class Panel final
 
   public:
     static LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
+    static LRESULT CALLBACK ServiceProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
     static LRESULT CALLBACK ColliderProc(HWND, UINT, WPARAM, LPARAM);
     static LRESULT CALLBACK ListProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
     static LRESULT CALLBACK ColliderInputProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
@@ -273,6 +293,11 @@ class Panel final
     void SizeFilterItems() const;
     void DrawComboItem(const DRAWITEMSTRUCT&) const;
     void UpdateConnectionHeader();
+    void UpdateConnectionBar();
+    void ShowDisconnected();
+    void ServiceTick();
+    void BeginSession(bool reconnect);
+    HWND DialogOwner() const;
     void DrawConnectionStatus(const DRAWITEMSTRUCT&) const;
     bool DrawFormControl(const DRAWITEMSTRUCT&) const;
     void Layout();
@@ -298,8 +323,9 @@ class Panel final
     void ApplyVehicle();
     void Operate(std::wstring label, std::function<void(const WyBridgeTask&)> operation = {},
                  std::function<void()> onSuccess = {}, ConnectionRequest connection = ConnectionRequest::None,
-                 bool selectedOnly = false);
+                 OutlineUpdate update = OutlineUpdate::Full);
     void SetStatus(const std::wstring&);
+    void ReportOperationError(const std::wstring&);
     void OpenColliderDialog();
     void CloseColliderDialog();
     bool HandleTextFocus(WPARAM, LPARAM);
@@ -341,10 +367,179 @@ Panel::~Panel()
 }
 void Panel::Destroy()
 {
+    client_.PauseConnection();
+    if (serviceWindow_)
+    {
+        KillTimer(serviceWindow_, PollTimer);
+        WyRemoveConnectionBar();
+        DestroyWindow(serviceWindow_);
+        serviceWindow_ = nullptr;
+    }
     tasks_.Stop();
     CloseColliderDialog();
     if (window_)
         DestroyWindow(window_);
+}
+void Panel::StartService()
+{
+    if (serviceWindow_)
+        return;
+    serviceWindow_ = CreateWindowExW(0, L"STATIC", L"WyVehicleAssetBridge.Service", 0, 0, 0, 0, 0,
+                                     HWND_MESSAGE, nullptr, Module, nullptr);
+    if (!serviceWindow_ || !SetWindowSubclass(serviceWindow_, ServiceProc, 1, reinterpret_cast<DWORD_PTR>(this)) ||
+        !SetTimer(serviceWindow_, PollTimer, 600, nullptr))
+        throw std::runtime_error("无法启动 Max 载具桥接服务。");
+    // Run after plug-in initialization. The Max Qt main window may still be under construction.
+    PostMessageW(serviceWindow_, WM_TIMER, PollTimer, 0);
+}
+LRESULT CALLBACK Panel::ServiceProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR data)
+{
+    auto& service = *reinterpret_cast<Panel*>(data);
+    try
+    {
+        if (message == WM_TIMER && wParam == PollTimer)
+        {
+            service.ServiceTick();
+            return 0;
+        }
+        if (message == WyReconnectServiceMessage)
+        {
+            service.ReconnectService();
+            return 0;
+        }
+        if (message == WyDisconnectServiceMessage)
+        {
+            service.DisconnectService();
+            return 0;
+        }
+    }
+    catch (const std::exception& e)
+    {
+        service.SetStatus(Wide(e.what()));
+        OutputDebugStringA(e.what());
+    }
+    if (message == WM_NCDESTROY)
+        RemoveWindowSubclass(window, ServiceProc, id);
+    return DefSubclassProc(window, message, wParam, lParam);
+}
+HWND Panel::DialogOwner() const
+{
+    return window_ && IsWindowVisible(window_) ? window_ : GetCOREInterface()->GetMAXHWnd();
+}
+void Panel::UpdateConnectionBar()
+{
+    if (serviceWindow_)
+        WyUpdateConnectionBar(connected_ ? WyConnectionState::Connected :
+                            connecting_ ? WyConnectionState::Connecting : WyConnectionState::Disconnected, serviceWindow_);
+}
+void Panel::ReconnectService()
+{
+    reconnectPending_ = true;
+    ServiceTick();
+}
+void Panel::ShowDisconnected()
+{
+    connected_ = connecting_ = empty_ = false;
+    snapshot_["connected"] = false;
+    snapshot_["project"] = "";
+    UpdateConnectionHeader();
+    EnableControls();
+    if (window_)
+        UpdateDetails();
+    SetStatus(L"UE 已断开连接。");
+}
+void Panel::DisconnectService()
+{
+    reconnectPending_ = outlineRefreshPending_ = refreshAfterCancel_ = false;
+    queuedAction_ = {};
+    discardCompletion_ = busy_ || polling_ || openingSession_;
+    if (discardCompletion_)
+        tasks_.Cancel();
+    client_.PauseConnection();
+    ShowDisconnected();
+}
+void Panel::BeginSession(bool reconnect)
+{
+    if (reconnect)
+        client_.AllowReconnect();
+    const bool announce = reconnect || !nextConnectionAttempt_;
+    if (announce)
+    {
+        connected_ = false;
+        connecting_ = true;
+    }
+    openingSession_ = true;
+    nextConnectionAttempt_ = GetTickCount64() + 6000;
+    UpdateConnectionHeader();
+    EnableControls();
+    auto project = std::make_shared<std::string>();
+    try
+    {
+        tasks_.Start(serviceWindow_, GetCOREInterface()->GetMAXHWnd(), L"",
+            [this, project, reconnect](const WyBridgeTask& task) { *project = client_.OpenSession(task, reconnect); },
+            [this, project](const std::string& error)
+            {
+                openingSession_ = connecting_ = false;
+                if (std::exchange(discardCompletion_, false))
+                {
+                    EnableControls();
+                    PostMessageW(serviceWindow_, WM_TIMER, PollTimer, 0);
+                    return;
+                }
+                connected_ = error.empty() && client_.IsConnected();
+                snapshot_["project"] = connected_ ? *project : std::string{};
+                UpdateConnectionHeader();
+                EnableControls();
+                if (connected_ && IsWindowVisible(window_))
+                    outlineRefreshPending_ = true;
+                else if (!error.empty())
+                    SetStatus(L"连接失败：" + Wide(error));
+                PostMessageW(serviceWindow_, WM_TIMER, PollTimer, 0);
+            }, false);
+    }
+    catch (...)
+    {
+        openingSession_ = connecting_ = false;
+        connected_ = false;
+        UpdateConnectionHeader();
+        EnableControls();
+        throw;
+    }
+}
+void Panel::ServiceTick()
+{
+    if (!GetCOREInterface()->GetMAXHWnd())
+        return;
+    UpdateConnectionBar(); // Also reattaches the controls when Max rebuilds its workspace.
+    if (sceneChanging_)
+        return;
+    client_.SetSessionVehicleName(WyReadVehicleName());
+    if (connected_ && !client_.IsConnected())
+        ShowDisconnected();
+    if (busy_ || polling_ || openingSession_)
+        return;
+    if (reconnectPending_)
+    {
+        reconnectPending_ = false;
+        BeginSession(true);
+        return;
+    }
+    auto action = std::move(queuedAction_);
+    if (action)
+    {
+        action();
+        return;
+    }
+    if (outlineRefreshPending_ && IsWindowVisible(window_))
+    {
+        outlineRefreshPending_ = false;
+        Operate(L"正在读取资源大纲", {}, {}, ConnectionRequest::Check);
+        return;
+    }
+    if (!connected_ && !client_.IsPaused() && GetTickCount64() >= nextConnectionAttempt_)
+        BeginSession(false);
+    else if (IsWindowVisible(window_))
+        Poll();
 }
 bool Panel::HandleTextFocus(WPARAM command, LPARAM source)
 {
@@ -563,6 +758,7 @@ void Panel::CreateControls()
     const auto label = [this](const wchar_t* text, int id) { return ControlWindow(L"STATIC", text, 0, id); };
     connection_ = ControlWindow(L"STATIC", L"正在连接", SS_OWNERDRAW, Connection);
     reconnect_ = ControlWindow(L"BUTTON", L"重新连接", BS_OWNERDRAW | WS_TABSTOP, Reconnect);
+    ControlWindow(L"BUTTON", L"断开连接", BS_OWNERDRAW | WS_TABSTOP, DisconnectButton);
     projectPath_ = ControlWindow(L"STATIC", L"", SS_OWNERDRAW | SS_NOTIFY, ProjectPath);
     ControlWindow(L"STATIC", L"载具类型", SS_OWNERDRAW, 2001);
     ControlWindow(L"STATIC", L"载具名", SS_OWNERDRAW, 2002);
@@ -629,7 +825,11 @@ void Panel::CreateControls()
 }
 void Panel::UpdateConnectionHeader()
 {
+    UpdateConnectionBar();
+    if (!window_)
+        return;
     SetWindowTextW(connection_, connected_ ? L"UE 已连接" : connecting_ ? L"正在连接" : L"UE 未连接");
+    ShowWindow(GetDlgItem(window_, DisconnectButton), connected_ ? SW_SHOWNA : SW_HIDE);
     const auto path = connected_ ? Wide(String(snapshot_, "project")) : std::wstring{};
     SetWindowTextW(projectPath_, path.empty() ? L"" : (L"工程路径  " + path).c_str());
     ShowWindow(projectPath_, path.empty() ? SW_HIDE : SW_SHOWNA);
@@ -724,7 +924,7 @@ bool Panel::DrawFormControl(const DRAWITEMSTRUCT& item) const
         return true;
     }
     const bool button = item.CtlType == ODT_BUTTON &&
-                        (item.CtlID == Reconnect || item.CtlID == ApplyFields || item.CtlID == RefreshButton ||
+                        (item.CtlID == Reconnect || item.CtlID == DisconnectButton || item.CtlID == ApplyFields || item.CtlID == RefreshButton ||
                          item.CtlID == CreateAll || item.CtlID == ColliderCancel || item.CtlID == ColliderGenerate ||
                          item.CtlID == ColliderAdvanced);
     const bool label = item.CtlType == ODT_STATIC &&
@@ -781,8 +981,10 @@ void Panel::Layout()
     const auto move = [this](int id, int x, int y, int width, int height)
     { MoveWindow(GetDlgItem(window_, id), x, y, std::max(1, width), std::max(1, height), TRUE); };
     const int reconnectWidth = Scale(100);
-    move(Connection, p, p, w - p * 2 - reconnectWidth - gap, line);
-    move(Reconnect, w - p - reconnectWidth, p, reconnectWidth, line);
+    const int disconnectSpace = connected_ ? reconnectWidth + gap : 0;
+    move(Connection, p, p, w - p * 2 - reconnectWidth - gap - disconnectSpace, line);
+    move(Reconnect, w - p - reconnectWidth - disconnectSpace, p, reconnectWidth, line);
+    move(DisconnectButton, w - p - reconnectWidth, p, reconnectWidth, line);
     const int pathHeight = connected_ && GetWindowTextLengthW(projectPath_) ? Scale(24) : 0;
     if (pathHeight)
         move(ProjectPath, p, p + line, w - p * 2, pathHeight);
@@ -827,6 +1029,11 @@ void Panel::SetStatus(const std::wstring& value)
 {
     SetWindowTextW(footer_, value.c_str());
 }
+void Panel::ReportOperationError(const std::wstring& error)
+{
+    SetStatus(L"操作失败：" + error);
+    MessageBoxW(DialogOwner(), error.c_str(), L"操作未完成", MB_OK | MB_ICONERROR);
+}
 void Panel::Refresh()
 {
     Operate(L"重新比对");
@@ -859,6 +1066,12 @@ void Panel::Poll()
             [this, snapshot](const std::string& error)
             {
                 polling_ = false;
+                if (std::exchange(discardCompletion_, false))
+                {
+                    EnableControls();
+                    PostMessageW(serviceWindow_, WM_TIMER, PollTimer, 0);
+                    return;
+                }
                 if (refreshAfterCancel_)
                 {
                     refreshAfterCancel_ = false;
@@ -882,13 +1095,13 @@ void Panel::Poll()
                 }
                 else
                 {
-                    connected_ = client_.CanPoll();
+                    connected_ = client_.IsConnected();
                     UpdateConnectionHeader();
                     EnableControls();
                     SetStatus(Wide(error));
                 }
-                auto action = std::move(queuedAction_);
-                if (action && !sceneChanging_ && IsWindowVisible(window_)) action();
+                if (queuedAction_ || reconnectPending_)
+                    PostMessageW(serviceWindow_, WM_TIMER, PollTimer, 0);
             }, false);
     }
     catch (...)
@@ -988,7 +1201,8 @@ void Panel::EnableControls()
 {
     if (!window_)
         return;
-    EnableWindow(GetDlgItem(window_, Reconnect), !busy_);
+    EnableWindow(GetDlgItem(window_, Reconnect), !busy_ && !openingSession_);
+    EnableWindow(GetDlgItem(window_, DisconnectButton), connected_);
     EnableWindow(GetDlgItem(window_, RefreshButton), !busy_);
     EnableWindow(GetDlgItem(window_, ApplyFields), !busy_ && metadataDraft_);
     EnableWindow(GetDlgItem(window_, CreateAll), !busy_ && connected_ && empty_);
@@ -1272,46 +1486,50 @@ void Panel::UpdateDetails()
     SetWindowTextW(details_, text.c_str());
 }
 void Panel::Operate(std::wstring label, std::function<void(const WyBridgeTask&)> operation, std::function<void()> onSuccess,
-                    ConnectionRequest connection, bool selectedOnly)
+                    ConnectionRequest connection, OutlineUpdate update)
 {
     if (busy_ || sceneChanging_)
         return;
-    if (polling_)
+    if (polling_ || openingSession_)
     {
-        if (!queuedAction_ || connection == ConnectionRequest::Reconnect)
-            queuedAction_ = [this, label, operation, onSuccess, connection, selectedOnly]
-                { Operate(label, operation, onSuccess, connection, selectedOnly); };
-        if (connection == ConnectionRequest::Reconnect)
-            tasks_.Cancel();
+        if (!queuedAction_)
+            queuedAction_ = [this, label, operation, onSuccess, connection, update]
+                { Operate(label, operation, onSuccess, connection, update); };
         return;
     }
-    if (!watcher_) watcher_ = std::make_unique<WyMaxSceneChanges>(true);
+    if (IsWindowVisible(window_) && !watcher_) watcher_ = std::make_unique<WyMaxSceneChanges>(true);
     struct Outcome
     {
         Json snapshot;
         std::string operationError;
+        bool cancelledWhileWaiting = false;
     };
     auto outcome = std::make_shared<Outcome>();
     const bool modifying = static_cast<bool>(operation);
     busy_ = true;
     backgroundConnection_ = connection != ConnectionRequest::None;
-    if (backgroundConnection_)
-        connected_ = false;
-    connecting_ = !connected_;
+    connecting_ = !connected_ && !client_.IsPaused();
     UpdateConnectionHeader();
     EnableControls();
     SetStatus(label);
     try
     {
-        tasks_.Start(window_, GetCOREInterface()->GetMAXHWnd(), label,
-            [this, outcome, operation = std::move(operation), connection, selectedOnly](const WyBridgeTask& task)
+        auto work = [this, outcome, operation = std::move(operation), connection, update](const WyBridgeTask& task)
             {
                 if (operation)
                 {
                     try { operation(task); }
+                    catch (const WyMaxSceneChanged& error)
+                    {
+                        outcome->operationError = update == OutlineUpdate::WatchSceneEdits
+                            ? "生成期间 Max 场景已更改。请确认选中对象后重新执行塌陷。"
+                            : error.what();
+                    }
                     catch (const std::exception& error) { outcome->operationError = error.what(); }
                 }
                 task.checkpoint();
+                if (update == OutlineUpdate::WatchSceneEdits)
+                    return;
                 WyBridgeClient::ConnectionChanged onConnection;
                 if (connection != ConnectionRequest::None)
                     onConnection = [this](bool connected, const std::string& project)
@@ -1322,17 +1540,51 @@ void Panel::Operate(std::wstring label, std::function<void(const WyBridgeTask&)>
                         UpdateConnectionHeader();
                         SetStatus(connected ? L"正在读取资源大纲…" : L"UE 未连接。");
                     };
-                outcome->snapshot = selectedOnly ? client_.AfterOperation(task) :
-                    client_.Refresh(task, connection == ConnectionRequest::Reconnect, onConnection);
+                outcome->snapshot = update == OutlineUpdate::SelectedItems ? client_.AfterOperation(task) :
+                    client_.Refresh(task, false, onConnection);
+            };
+        tasks_.Start(DialogOwner(), GetCOREInterface()->GetMAXHWnd(), label,
+            [this, work = std::move(work), outcome, connection](const WyBridgeTask& task)
+            {
+                if (connection == ConnectionRequest::None)
+                    outcome->cancelledWhileWaiting = !client_.RunUserTask(task, work);
+                else
+                    work(task);
             },
-            [this, outcome, label, modifying, connection, onSuccess = std::move(onSuccess)](const std::string& workerError)
+            [this, outcome, label, modifying, connection, update, onSuccess = std::move(onSuccess)](const std::string& workerError)
             {
                 busy_ = connecting_ = backgroundConnection_ = false;
+                if (std::exchange(discardCompletion_, false))
+                {
+                    EnableControls();
+                    PostMessageW(serviceWindow_, WM_TIMER, PollTimer, 0);
+                    return;
+                }
                 if (refreshAfterCancel_)
                 {
                     refreshAfterCancel_ = false;
                     if (!sceneChanging_ && IsWindowVisible(window_))
                         PostMessageW(window_, RefreshMessage, 0, 0);
+                    return;
+                }
+                if (outcome->cancelledWhileWaiting)
+                {
+                    UpdateConnectionHeader();
+                    EnableControls();
+                    SetStatus(L"已取消等待。");
+                    return;
+                }
+                if (update == OutlineUpdate::WatchSceneEdits)
+                {
+                    // Replacing the selected objects already feeds the normal scene watcher.
+                    connected_ = client_.IsConnected();
+                    UpdateConnectionHeader();
+                    EnableControls();
+                    const auto& failure = outcome->operationError.empty() ? workerError : outcome->operationError;
+                    if (!failure.empty())
+                        ReportOperationError(Wide(failure));
+                    else if (onSuccess)
+                        onSuccess();
                     return;
                 }
                 std::wstring error = Wide(workerError);
@@ -1347,13 +1599,14 @@ void Panel::Operate(std::wstring label, std::function<void(const WyBridgeTask&)>
                         error = Wide(String(snapshot_, "error"));
                     }
                     else
-                        empty_ = connected_ = false;
+                        empty_ = false;
                 }
                 catch (const std::exception& e)
                 {
-                    empty_ = connected_ = false;
+                    empty_ = false;
                     error = Wide(e.what());
                 }
+                connected_ = client_.IsConnected();
                 UpdateConnectionHeader();
                 EnableControls();
                 BuildVisible();
@@ -1366,11 +1619,7 @@ void Panel::Operate(std::wstring label, std::function<void(const WyBridgeTask&)>
                 }
                 UpdateDetails();
                 if (!outcome->operationError.empty())
-                {
-                    const auto failure = Wide(outcome->operationError);
-                    SetStatus(L"操作失败：" + failure);
-                    MessageBoxW(window_, failure.c_str(), L"操作未完成", MB_OK | MB_ICONERROR);
-                }
+                    ReportOperationError(Wide(outcome->operationError));
                 else if (!error.empty())
                     SetStatus((connection != ConnectionRequest::None && !connected_ ? L"连接失败：" : L"比对未完成：") + error);
                 else if (modifying)
@@ -1408,7 +1657,7 @@ void Panel::Sync(const std::vector<std::string>& ids, bool toUE)
     }
     Operate(toUE ? L"Max → UE" : L"UE → Max",
             [this, eligible = std::move(eligible), toUE](const WyBridgeTask& task) { client_.Sync(eligible, toUE, task); },
-            {}, ConnectionRequest::None, true);
+            {}, ConnectionRequest::None, OutlineUpdate::SelectedItems);
 }
 void Panel::CreateMissing()
 {
@@ -1479,6 +1728,32 @@ void Panel::BuildCollision()
                     selected_ = {"BodyCollider"};
                 }
             });
+}
+void Panel::CollapseSelection()
+{
+    if (!connected_ || busy_ || sceneChanging_)
+        return;
+    auto result = std::make_shared<WyHullCollapseResult>();
+    Operate(L"塌陷为 UE 碰撞体",
+            [this, result, selection = WySelectedHullNodes()](const WyBridgeTask& task)
+            { *result = client_.CollapseSelectedMeshes(selection, task); },
+            [this, result]
+            {
+                std::wstring summary = L"已塌陷 " + std::to_wstring(result->replaced) + L" 个对象";
+                if (!result->errors.empty())
+                    summary += L"，跳过 " + std::to_wstring(result->errors.size()) + L" 个对象";
+                summary += result->replaced ? L"。可使用 Ctrl+Z 撤销。" : L"。";
+                SetStatus(summary);
+                if (!result->errors.empty())
+                {
+                    std::wstring detail = summary + L"\r\n";
+                    for (const auto& error : result->errors)
+                        detail += L"\r\n" + Wide(error);
+                    MessageBoxW(DialogOwner(), detail.c_str(), L"塌陷为 UE 碰撞体", MB_OK | MB_ICONWARNING);
+                }
+                else if (!IsWindowVisible(window_))
+                    GetCOREInterface()->DisplayTempPrompt(summary.c_str(), 3500);
+            }, ConnectionRequest::None, OutlineUpdate::WatchSceneEdits);
 }
 void Panel::ApplyVehicle()
 {
@@ -1724,6 +1999,8 @@ RECT Panel::SelectButtonRect(RECT bounds) const
 }
 void Panel::DrawStateIcon(HDC dc, RECT& text, const Node& node) const
 {
+    if (!connected_)
+        return;
     const bool equal = node.status == "equal";
     const bool different = node.status == "different";
     if (!equal && !different && node.status != "ueMissing" && node.status != "maxMissing")
@@ -2297,10 +2574,6 @@ LRESULT CALLBACK Panel::WindowProc(HWND window, UINT message, WPARAM wParam, LPA
         {
         case WM_CREATE:
             panel->CreateControls();
-            SetTimer(window, PollTimer, 600, nullptr);
-            return 0;
-        case WM_TIMER:
-            if (wParam == PollTimer) panel->Poll();
             return 0;
         case WM_MEASUREITEM:
             if (auto* item = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam); item && item->CtlType == ODT_COMBOBOX && item->CtlID == Filter)
@@ -2315,7 +2588,10 @@ LRESULT CALLBACK Panel::WindowProc(HWND window, UINT message, WPARAM wParam, LPA
             break;
         case RefreshMessage:
             if (IsWindowVisible(window))
-                panel->Operate(L"正在连接", {}, {}, ConnectionRequest::Check);
+            {
+                panel->outlineRefreshPending_ = true;
+                panel->ServiceTick();
+            }
             return 0;
         case WM_SIZE:
             panel->Layout();
@@ -2334,23 +2610,14 @@ LRESULT CALLBACK Panel::WindowProc(HWND window, UINT message, WPARAM wParam, LPA
             return 0;
         }
         case WM_CLOSE:
-            if (!panel->busy_ || panel->backgroundConnection_)
-            {
-                panel->CloseColliderDialog();
-                panel->ReleaseTextFocus();
-                ShowWindow(window, SW_HIDE);
-                panel->queuedAction_ = {};
-                if (panel->backgroundConnection_)
-                {
-                    panel->refreshAfterCancel_ = true;
-                    panel->tasks_.Cancel();
-                }
-            }
+            panel->CloseColliderDialog();
+            panel->ReleaseTextFocus();
+            ShowWindow(window, SW_HIDE);
+            panel->outlineRefreshPending_ = false;
+            panel->watcher_.reset();
             return 0;
         case WM_DESTROY:
-            KillTimer(window, PollTimer);
             panel->watcher_.reset();
-            panel->tasks_.Stop();
             panel->CloseColliderDialog();
             panel->ReleaseTextFocus();
             GetCOREInterface()->UnRegisterDlgWnd(window);
@@ -2373,9 +2640,14 @@ LRESULT CALLBACK Panel::WindowProc(HWND window, UINT message, WPARAM wParam, LPA
             if (panel->HandleTextFocus(wParam, lParam))
                 return 0;
             const int id = LOWORD(wParam), event = HIWORD(wParam);
+            if (id == DisconnectButton && event == BN_CLICKED)
+            {
+                panel->DisconnectService();
+                return 0;
+            }
             if (id == Reconnect && event == BN_CLICKED)
             {
-                panel->Operate(L"正在连接", {}, {}, ConnectionRequest::Reconnect);
+                panel->ReconnectService();
                 return 0;
             }
             if (id == RefreshButton)
@@ -2540,21 +2812,47 @@ LRESULT CALLBACK Panel::WindowProc(HWND window, UINT message, WPARAM wParam, LPA
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-class ShowPanelAction final : public ActionItem
+bool HasSelectedMesh()
 {
+    auto* core = GetCOREInterface();
+    const auto time = core->GetTime();
+    for (int i = 0; i < core->GetSelNodeCount(); ++i)
+        if (auto* node = core->GetSelNode(i))
+            if (auto* obj = node->EvalWorldState(time).obj; obj && obj->SuperClassID() == GEOMOBJECT_CLASS_ID &&
+                obj->CanConvertToType(triObjectClassID))
+                return true;
+    return false;
+}
+
+class BridgeAction final : public ActionItem
+{
+    int id_;
   public:
+    explicit BridgeAction(int id) : id_(id) {}
     int GetId() override
     {
-        return ShowActionId;
+        return id_;
     }
     BOOL ExecuteAction() override
     {
-        Show();
+        if (id_ == ShowActionId)
+            Show();
+        else if (IsEnabled())
+        {
+            try { MainPanel->CollapseSelection(); }
+            catch (const std::exception& e)
+            {
+                MessageBoxW(GetCOREInterface()->GetMAXHWnd(), Wide(e.what()).c_str(), L"塌陷为 UE 碰撞体", MB_OK | MB_ICONERROR);
+                return FALSE;
+            }
+        }
+        else
+            return FALSE;
         return TRUE;
     }
     void GetButtonText(MSTR& text) override
     {
-        text = _T("载具资源桥接");
+        text = id_ == ShowActionId ? _T("载具资源桥接") : _T("塌陷为 UE 碰撞体");
     }
     void GetMenuText(MSTR& text) override
     {
@@ -2562,7 +2860,7 @@ class ShowPanelAction final : public ActionItem
     }
     void GetDescriptionText(MSTR& text) override
     {
-        text = _T("打开望月载具工具原生面板");
+        text = id_ == ShowActionId ? _T("打开望月载具工具原生面板") : _T("用 UE 生成的凸包替换选中的网格");
     }
     void GetCategoryText(MSTR& text) override
     {
@@ -2574,17 +2872,36 @@ class ShowPanelAction final : public ActionItem
     }
     BOOL IsItemVisible() override
     {
-        return TRUE;
+        return id_ == ShowActionId || HasSelectedMesh();
     }
     BOOL IsEnabled() override
     {
-        return TRUE;
+        return id_ == ShowActionId || (MainPanel && MainPanel->CanCollapseSelection() && HasSelectedMesh());
     }
     void DeleteThis() override
     {
         delete this;
     }
 };
+void AddQuadMenuAction(MaxSDK::CUI::ICuiQuadMenuManager* manager)
+{
+    using namespace MaxSDK::CUI;
+    if (!manager || manager->GetMenuItemById(CollapseQuadItemIdentifier))
+        return;
+    auto* context = manager->GetContextById(kViewportQuadContextId);
+    auto* quad = context ? context->GetRightClickMenuByModifiers(kNoModifier) : nullptr;
+    if (!quad)
+        quad = manager->GetQuadMenuById(kViewportQuadMenuId);
+    if (quad)
+    {
+        for (auto position : {QuadPosition::kBottomRight, QuadPosition::kTopRight, QuadPosition::kTopLeft, QuadPosition::kBottomLeft})
+            if (auto* menu = quad->GetMenuByPos(position))
+            {
+                menu->CreateAction(CollapseQuadItemIdentifier, ActionTableIdentifier, CollapseActionId, _T("塌陷为 UE 碰撞体"));
+                return;
+            }
+    }
+}
 void AddMenu(MaxSDK::CUI::ICuiMenuManager* manager)
 {
     if (!manager || manager->GetMenuById(MenuIdentifier))
@@ -2600,7 +2917,10 @@ void MenuNotification(void*, NotifyInfo* info)
 {
     try
     {
-        AddMenu(GetNotifyParam<NOTIFY_CUI_REGISTER_MENUS>(info));
+        if (info->intcode == NOTIFY_CUI_REGISTER_QUAD_MENUS)
+            AddQuadMenuAction(GetNotifyParam<NOTIFY_CUI_REGISTER_QUAD_MENUS>(info));
+        else
+            AddMenu(GetNotifyParam<NOTIFY_CUI_REGISTER_MENUS>(info));
     }
     catch (...)
     {
@@ -2611,6 +2931,12 @@ constexpr int SceneNotifications[] = {
     NOTIFY_FILE_PRE_OPEN, NOTIFY_SYSTEM_PRE_RESET, NOTIFY_SYSTEM_PRE_NEW,
     NOTIFY_FILE_OPEN_FAILED, NOTIFY_FILE_POST_OPEN, NOTIFY_SYSTEM_POST_RESET, NOTIFY_SYSTEM_POST_NEW
 };
+void ShutdownNotification(void*, NotifyInfo*)
+{
+    // Max has accepted the exit. Remove our timers, Qt widgets and actions
+    // while the scripting runtime and the host's menu managers are still alive.
+    Shutdown();
+}
 void SceneNotification(void*, NotifyInfo* info)
 {
     if (!MainPanel || !info)
@@ -2648,17 +2974,24 @@ void Initialize(HINSTANCE module)
         RegisteredActions = new ActionTable(ActionTableIdentifier, kActionMainUIContext, MSTR(_T("望月载具工具")));
         actions->RegisterActionTable(RegisteredActions);
     }
-    RegisteredAction = new ShowPanelAction();
+    RegisteredAction = new BridgeAction(ShowActionId);
     RegisteredActions->AppendOperation(RegisteredAction);
+    RegisteredCollapseAction = new BridgeAction(CollapseActionId);
+    RegisteredActions->AppendOperation(RegisteredCollapseAction);
     actions->ActivateActionTable(&RegisteredCallback, ActionTableIdentifier);
     RegisterNotification(MenuNotification, nullptr, NOTIFY_CUI_REGISTER_MENUS);
+    RegisterNotification(MenuNotification, nullptr, NOTIFY_CUI_REGISTER_QUAD_MENUS);
     for (auto code : SceneNotifications)
         RegisterNotification(SceneNotification, nullptr, code);
+    RegisterNotification(ShutdownNotification, nullptr, NOTIFY_SYSTEM_SHUTDOWN_CHECK_PASSED);
     Initialized = true;
+    MainPanel = std::make_unique<Panel>();
+    MainPanel->StartService();
     // Startup registration is driven by the notification; late loading can use the active manager.
     try
     {
         AddMenu(GetCOREInterface()->GetICuiMenuManager());
+        AddQuadMenuAction(GetCOREInterface()->GetICuiQuadMenuManager());
     }
     catch (...)
     {
@@ -2668,7 +3001,10 @@ void Shutdown()
 {
     if (!Initialized)
         return;
+    Initialized = false;
+    UnRegisterNotification(ShutdownNotification, nullptr, NOTIFY_SYSTEM_SHUTDOWN_CHECK_PASSED);
     UnRegisterNotification(MenuNotification, nullptr, NOTIFY_CUI_REGISTER_MENUS);
+    UnRegisterNotification(MenuNotification, nullptr, NOTIFY_CUI_REGISTER_QUAD_MENUS);
     for (auto code : SceneNotifications)
         UnRegisterNotification(SceneNotification, nullptr, code);
     MainPanel.reset();
@@ -2677,6 +3013,10 @@ void Shutdown()
         if (auto* manager = GetCOREInterface()->GetICuiMenuManager())
             if (auto* menu = manager->GetMainMenuBar())
                 menu->DeleteItem(MenuIdentifier);
+        if (auto* quads = GetCOREInterface()->GetICuiQuadMenuManager())
+            if (auto* item = quads->GetMenuItemById(CollapseQuadItemIdentifier))
+                if (auto* owner = item->GetParent())
+                    owner->DeleteItem(CollapseQuadItemIdentifier);
     }
     catch (...)
     {
@@ -2685,20 +3025,21 @@ void Shutdown()
     actions->DeactivateActionTable(&RegisteredCallback, ActionTableIdentifier);
     if (RegisteredActions && RegisteredAction)
         RegisteredActions->DeleteOperation(RegisteredAction);
+    if (RegisteredActions && RegisteredCollapseAction)
+        RegisteredActions->DeleteOperation(RegisteredCollapseAction);
+    RegisteredCollapseAction = nullptr;
     RegisteredAction = nullptr;
     RegisteredActions = nullptr;
     UnregisterClassW(PanelClass, Module);
     UnregisterClassW(ColliderClass, Module);
     WyMaxTaskRunner::Unregister(Module);
-    Initialized = false;
 }
 void Show()
 {
     try
     {
-        if (!MainPanel)
-            MainPanel = std::make_unique<Panel>();
-        MainPanel->Show();
+        if (MainPanel)
+            MainPanel->Show();
     }
     catch (const std::exception& error)
     {

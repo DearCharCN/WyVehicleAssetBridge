@@ -86,7 +86,7 @@ JArray Vec4(const FVector4f &V)
 {
     return {JN(V.X), JN(V.Y), JN(V.Z), JN(V.W)};
 }
-bool Numbers(const TSharedPtr<FJsonValue> &V, int32 Count, TArray<double> &Out)
+bool Numbers(const TSharedPtr<FJsonValue> &V, int32 Count, TArray<double> &Out, bool StrictNumeric = false)
 {
     const JArray *A = nullptr;
     if (!V || !V->TryGetArray(A) || A->Num() != Count)
@@ -95,7 +95,7 @@ bool Numbers(const TSharedPtr<FJsonValue> &V, int32 Count, TArray<double> &Out)
     for (const auto &X : *A)
     {
         double N;
-        if (!X || !X->TryGetNumber(N) || !FMath::IsFinite(N) || FMath::Abs(N) > 1.e8)
+        if (!X || (StrictNumeric && X->Type != EJson::Number) || !X->TryGetNumber(N) || !FMath::IsFinite(N) || FMath::Abs(N) > 1.e8)
             return false;
         Out.Add(N);
     }
@@ -1184,6 +1184,27 @@ bool BuildConvexSurface(TArray<FVector> &Points, TArray<FIntVector> &Faces, FStr
     Points = MoveTemp(Compact);
     return true;
 }
+JObject ConvexSurfaceJson(const FString &Name, const TArray<FVector>& Points, const TArray<FIntVector>& Faces,
+                          const FTransform& Body, const FTransform& Element)
+{
+    JArray Positions, Triangles;
+    Positions.Reserve(Points.Num());
+    Triangles.Reserve(Faces.Num());
+    for (const auto& P : Points)
+        Positions.Add(JA(Vec(Body.TransformPosition(Element.TransformPosition(P)))));
+    const bool Reflected = Body.GetDeterminant() * Element.GetDeterminant() < 0;
+    for (auto F : Faces)
+    {
+        if (Reflected)
+            Swap(F.Y, F.Z);
+        Triangles.Add(JA({JN(F.X), JN(F.Y), JN(F.Z)}));
+    }
+    auto Shape = MakeShared<FJsonObject>();
+    Shape->SetStringField(TEXT("name"), Name);
+    Shape->SetArrayField(TEXT("positions"), MoveTemp(Positions));
+    Shape->SetArrayField(TEXT("triangles"), MoveTemp(Triangles));
+    return Shape;
+}
 JObject ReadConvex(const FKConvexElem& Elem, const FTransform& Body, FString& Why)
 {
     TArray<FVector> Points = Elem.VertexData;
@@ -1205,22 +1226,8 @@ JObject ReadConvex(const FKConvexElem& Elem, const FTransform& Body, FString& Wh
     }
     if (!BuildConvexSurface(Points, Faces, Why))
         return nullptr;
-    JArray Positions, Triangles;
-    const FTransform Element = HasEditorVertices ? Elem.GetTransform() : FTransform::Identity;
-    for (const auto& P : Points)
-        Positions.Add(JA(Vec(Body.TransformPosition(Element.TransformPosition(P)))));
-    const bool Reflected = Body.GetDeterminant() * Element.GetDeterminant() < 0;
-    for (auto F : Faces)
-    {
-        if (Reflected)
-            Swap(F.Y, F.Z);
-        Triangles.Add(JA({JN(F.X), JN(F.Y), JN(F.Z)}));
-    }
-    auto Shape = MakeShared<FJsonObject>();
-    Shape->SetStringField(TEXT("name"), Elem.GetName().ToString());
-    Shape->SetArrayField(TEXT("positions"), Positions);
-    Shape->SetArrayField(TEXT("triangles"), Triangles);
-    return Shape;
+    return ConvexSurfaceJson(Elem.GetName().ToString(), Points, Faces, Body,
+                             HasEditorVertices ? Elem.GetTransform() : FTransform::Identity);
 }
 
 // The editable shape can change in element space without changing a single baked
@@ -2424,6 +2431,59 @@ void SetStaticSectionMaterials(FMeshState& State, int32 Lod, const TArray<FName>
     }
 }
 
+// Shared by FKConvexElem creation and the asset-free Max selection command.
+bool DecodeConvexSurface(const JArray &Positions, const JArray &Triangles, const FTransform &Frame,
+                         TArray<FVector> &Points, TArray<FIntVector> &Faces, FString &Why, bool StrictNumeric = false)
+{
+    TArray<double> V;
+    TArray<FVector> Input;
+    Input.Reserve(Positions.Num());
+    for (const auto &P : Positions)
+    {
+        if (!Numbers(P, 3, V, StrictNumeric))
+        {
+            Why = TEXT("碰撞顶点必须是三个有效的坐标数值。");
+            return false;
+        }
+        Input.Add(Frame.InverseTransformPosition(FVector(V[0], V[1], V[2])));
+    }
+    TBitArray<> Used(false, Input.Num());
+    Faces.Reserve(Triangles.Num());
+    const bool Mirrored = Frame.GetDeterminant() < 0;
+    for (const auto &T : Triangles)
+    {
+        if (!Numbers(T, 3, V, StrictNumeric))
+        {
+            Why = TEXT("碰撞三角面必须包含三个顶点索引。");
+            return false;
+        }
+        FIntVector F;
+        for (int32 K = 0; K < 3; ++K)
+        {
+            if (V[K] < 0 || V[K] >= Input.Num() || FMath::FloorToDouble(V[K]) != V[K])
+            {
+                Why = TEXT("碰撞三角面的顶点索引无效。");
+                return false;
+            }
+            F[K] = int32(V[K]);
+            Used[F[K]] = true;
+        }
+        if (Mirrored)
+            Swap(F.Y, F.Z);
+        Faces.Add(F);
+    }
+    // Ignore isolated vertices and retain input ordering for an already-valid convex mesh.
+    TArray<int32> Remap;
+    Remap.SetNumUninitialized(Input.Num());
+    for (int32 I = 0; I < Input.Num(); ++I)
+        if (Used[I])
+            Remap[I] = Points.Add(Input[I]);
+    for (auto &F : Faces)
+        for (int32 K = 0; K < 3; ++K)
+            F[K] = Remap[F[K]];
+    return BuildConvexSurface(Points, Faces, Why);
+}
+
 bool ConvexShapes(const JObject &Data, const FReferenceSkeleton &Ref, FKAggregateGeom &Out, FString &Why)
 {
     const int32 Bone = VehicleBodyBone(Ref);
@@ -2449,54 +2509,11 @@ bool ConvexShapes(const JObject &Data, const FReferenceSkeleton &Ref, FKAggregat
             return false;
         }
         Names.Add(Name);
-        TArray<double> V;
-        TArray<FVector> Input;
         TArray<FIntVector> Faces;
-        TSet<int32> Used;
-        for (const auto &P : *Positions)
-        {
-            if (!Numbers(P, 3, V))
-            {
-                Why = TEXT("Invalid collision position");
-                return false;
-            }
-            Input.Add(Body.InverseTransformPosition(FVector(V[0], V[1], V[2])));
-        }
-        for (const auto &T : *Triangles)
-        {
-            if (!Numbers(T, 3, V))
-            {
-                Why = TEXT("Invalid collision triangle");
-                return false;
-            }
-            FIntVector F;
-            for (int32 K = 0; K < 3; ++K)
-            {
-                if (V[K] < 0 || V[K] >= Input.Num() || FMath::FloorToDouble(V[K]) != V[K])
-                {
-                    Why = TEXT("Collision triangle index out of range");
-                    return false;
-                }
-                F[K] = int32(V[K]);
-                Used.Add(F[K]);
-            }
-            if (Body.GetDeterminant() < 0)
-                Swap(F.Y, F.Z);
-            Faces.Add(F);
-        }
-        // Only triangle-referenced vertices participate. A hand-made open or concave
-        // mesh becomes one UE convex element; its name and grouping remain intact.
         FKConvexElem Elem;
         Elem.SetName(FName(*Name));
-        TMap<int32, int32> Remap;
-        for (int32 I = 0; I < Input.Num(); ++I)
-            if (Used.Contains(I))
-                Remap.Add(I, Elem.VertexData.Add(Input[I]));
-        for (auto &F : Faces)
-            for (int32 K = 0; K < 3; ++K)
-                F[K] = Remap[F[K]];
         FString HullError;
-        if (!BuildConvexSurface(Elem.VertexData, Faces, HullError))
+        if (!DecodeConvexSurface(*Positions, *Triangles, Body, Elem.VertexData, Faces, HullError))
         {
             Why = FString::Printf(TEXT("碰撞子节点“%s”：%s"), *Name, *HullError);
             return false;
@@ -3073,6 +3090,63 @@ JObject Write(const JObject &R, const FVehicle &V)
     return Result;
 }
 } // namespace WyAssets
+
+TSharedPtr<FJsonObject> WyCollapseHulls(const TSharedPtr<FJsonObject>& Request)
+{
+    using namespace WyAssets;
+    const JArray* Items = nullptr;
+    if (!Request->TryGetArrayField(TEXT("items"), Items) || Items->IsEmpty())
+        return WyAssets::Error(TEXT("请选择至少一个网格以生成碰撞体。"));
+
+    JArray Results;
+    Results.Reserve(Items->Num());
+    TSet<FString> Seen, Duplicates;
+    for (const auto& Value : *Items)
+    {
+        const JObject* ItemObject = nullptr;
+        FString Id;
+        if (Value && Value->TryGetObject(ItemObject) && (*ItemObject)->HasTypedField<EJson::String>(TEXT("id")) &&
+            (*ItemObject)->TryGetStringField(TEXT("id"), Id))
+        {
+            if (Seen.Contains(Id)) Duplicates.Add(Id);
+            else Seen.Add(Id);
+        }
+    }
+    for (const auto& Value : *Items)
+    {
+        FString Id, Name, Why;
+        const JObject* Input = nullptr;
+        const JArray *Positions = nullptr, *Triangles = nullptr;
+        TArray<FVector> Points;
+        TArray<FIntVector> Faces;
+        JObject Result = MakeShared<FJsonObject>();
+        if (Value && Value->TryGetObject(Input))
+        {
+            if ((*Input)->HasTypedField<EJson::String>(TEXT("id"))) (*Input)->TryGetStringField(TEXT("id"), Id);
+            if ((*Input)->HasTypedField<EJson::String>(TEXT("name"))) (*Input)->TryGetStringField(TEXT("name"), Name);
+        }
+        if (Id.IsEmpty() || Name.IsEmpty())
+            Why = TEXT("网格缺少标识或名称。");
+        else if (Duplicates.Contains(Id))
+            Why = TEXT("请求中有重复的网格标识。");
+        else if (!(*Input)->TryGetArrayField(TEXT("positions"), Positions) ||
+                 !(*Input)->TryGetArrayField(TEXT("triangles"), Triangles) || Triangles->IsEmpty())
+            Why = TEXT("网格缺少顶点或三角面。");
+        else if (DecodeConvexSurface(*Positions, *Triangles, FTransform::Identity, Points, Faces, Why, true))
+            Result = ConvexSurfaceJson(Name, Points, Faces, FTransform::Identity, FTransform::Identity);
+        if (!Why.IsEmpty())
+        {
+            Result->SetStringField(TEXT("error"), Why);
+            Result->SetStringField(TEXT("name"), Name);
+        }
+        Result->SetStringField(TEXT("id"), Id);
+        Results.Add(JV(Result));
+    }
+    auto Reply = MakeShared<FJsonObject>();
+    Reply->SetBoolField(TEXT("ok"), true);
+    Reply->SetArrayField(TEXT("items"), MoveTemp(Results));
+    return Reply;
+}
 
 bool WyVehicleLodStamps(UObject* LoadedAsset, TArray<FString>& OrderedLodIds, FString& SharedSignature)
 {

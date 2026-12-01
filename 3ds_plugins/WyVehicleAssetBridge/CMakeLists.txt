@@ -32,7 +32,8 @@ endforeach()
 
 add_library(WyVehicleAssetBridge SHARED Source/WyVehicleAssetBridge.cpp
     Source/MaxPanel.cpp Source/MaxTask.cpp Source/MaxScene.cpp Source/MaxSceneExplorer.cpp Source/MaxSceneChanges.cpp
-    Source/MaxColliderPreview.cpp Source/BridgeClient.cpp Source/BridgeCompare.cpp)
+    Source/MaxColliderPreview.cpp Source/MaxConnectionBar.cpp Source/MaxConnectionBar.rc
+    Source/BridgeClient.cpp Source/BridgeCompare.cpp)
 # 3ds Max 2025 uses C++20 (Autodesk CY24 / 2025 VFX platform alignment).
 target_compile_features(WyVehicleAssetBridge PRIVATE cxx_std_20)
 target_compile_definitions(WyVehicleAssetBridge PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _ITERATOR_DEBUG_LEVEL=0)

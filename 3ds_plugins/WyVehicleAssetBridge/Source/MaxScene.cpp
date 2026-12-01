@@ -1,5 +1,6 @@
 #include "MaxScene.h"
 #include <Windows.h>
+#include <bcrypt.h>
 #include <max.h>
 #include <geom/dpoint3.h>
 #include <geom/dmatrix3.h>
@@ -43,8 +44,9 @@ constexpr std::string_view HullIdPrefix = "BodyCollider/";
 constexpr wchar_t ColliderModeProperty[] = L"WY.BodyColliderMode";
 constexpr wchar_t ColliderHeightProperty[] = L"WY.BodyColliderWorldZCm";
 constexpr wchar_t ColliderSimplificationProperty[] = L"WY.BodyColliderSimplification";
+constexpr wchar_t VehicleNameProperty[] = L"WY.VehicleName";
 const std::pair<const char *, const wchar_t *> VehicleFieldKeys[] = {
-    {"type", L"WY.VehicleType"}, {"name", L"WY.VehicleName"}, {"variant", L"WY.VariantName"}};
+    {"type", L"WY.VehicleType"}, {"name", VehicleNameProperty}, {"variant", L"WY.VariantName"}};
 std::uint64_t selectionEpoch = 1;
 thread_local const std::function<void()> *scenePaint = nullptr;
 
@@ -841,39 +843,43 @@ struct PauseHold
         theHold.Resume();
     }
 };
-void ApplyObject(ULONG handle, Object *object)
+void ApplyObject(ULONG handle, Object *object, int pipelineRef = -1)
 {
     if (auto *node = GetCOREInterface()->GetINodeByHandle(handle))
     {
-        node->SetObjectRef(object);
+        if (pipelineRef < 0)
+            node->SetObjectRef(object);
+        else
+            node->ReplaceReference(pipelineRef, object);
         node->NotifyDependents(FOREVER, PART_ALL, REFMSG_CHANGE);
     }
 }
 class ObjectRestore final : public RestoreObj
 {
     ULONG handle;
+    int pipelineRef;
     SingleRefMaker before, after;
 
   public:
-    ObjectRestore(INode *n, Object *replacement)
-        : handle(n->GetHandle()), before(n->GetObjectRef()), after(replacement)
+    ObjectRestore(INode *n, Object *replacement, int ref)
+        : handle(n->GetHandle()), pipelineRef(ref),
+          before(ref < 0 ? n->GetObjectRef() : n->GetObjOrWSMRef()), after(replacement)
     {
     }
     void Restore(int) override
     {
-        ApplyObject(handle, static_cast<Object *>(before.GetRef()));
+        ApplyObject(handle, static_cast<Object *>(before.GetRef()), pipelineRef);
     }
     void Redo() override
     {
-        ApplyObject(handle, static_cast<Object *>(after.GetRef()));
+        ApplyObject(handle, static_cast<Object *>(after.GetRef()), pipelineRef);
     }
 };
-void ReplaceObject(INode *node, Object *object)
+void ReplaceObject(INode *node, Object *object, int pipelineRef = -1)
 {
-    theHold.Put(new ObjectRestore(node, object));
-    theHold.Suspend();
-    ApplyObject(node->GetHandle(), object);
-    theHold.Resume();
+    theHold.Put(new ObjectRestore(node, object, pipelineRef));
+    PauseHold pause;
+    ApplyObject(node->GetHandle(), object, pipelineRef);
 }
 INode *MakeNode(Object *object, const std::string &name, INode *parent, const Matrix3 &tm)
 {
@@ -2154,6 +2160,11 @@ nlohmann::json WyReadSceneContext()
     MainThread();
     return {{"vehicle", ReadFields()}, {"scale", Cm()}, {"time", GetCOREInterface()->GetTime()}};
 }
+std::string WyReadVehicleName()
+{
+    MainThread();
+    return SceneTextProperty(VehicleNameProperty).value_or("");
+}
 nlohmann::json WyColliderBuildSettings::HullParameters() const
 {
     return {{"maxHullVertices", maxHullVertices}, {"degenerateEdgeTolerance", degenerateEdgeTolerance},
@@ -2422,4 +2433,170 @@ bool WyHasColliderMeshes()
             found = true;
     });
     return found;
+}
+
+namespace
+{
+Json SelectedHullKey(INode *node)
+{
+    Json key = NodeKey(node);
+    key["anim"] = Animatable::GetHandleByAnim(node);
+    auto *pipeline = node->GetObjOrWSMRef();
+    key["pipeline"] = pipeline ? Animatable::GetHandleByAnim(pipeline) : Animatable::kInvalidAnimHandle;
+    return key;
+}
+
+INode *SelectedHullNode(const Json &key)
+{
+    auto *node = GetCOREInterface()->GetINodeByHandle(key.at("handle").get<ULONG>());
+    Require(node && node->GetParentNode() && SelectedHullKey(node) == key, "节点或修改器堆栈已改变，请重新执行。");
+    return node;
+}
+
+void CheckHullContext(const Json &state)
+{
+    MainThread();
+    Require(state.at("epoch") == selectionEpoch && state.at("time") == GetCOREInterface()->GetTime() &&
+                state.at("cm") == Cm(), "场景、当前帧或系统单位已改变，请重新执行。");
+}
+
+template<class T> std::array<UCHAR, 32> HullArrayDigest(std::vector<T> &values)
+{
+    Require(values.size() <= std::numeric_limits<ULONG>::max() / sizeof(T), "网格数据过大。");
+    std::array<UCHAR, 32> digest{};
+    Require(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, reinterpret_cast<PUCHAR>(values.data()),
+                       static_cast<ULONG>(values.size() * sizeof(T)), digest.data(),
+                       static_cast<ULONG>(digest.size())) >= 0, "无法校验选中网格的数据。");
+    return digest;
+}
+
+// Bake the evaluated mesh into the existing node's object space. Using only that
+// frame avoids baking an ordinary pivot, parent or node transform into the hull.
+Json CaptureSelectedHull(INode *node, TimeValue time, double cm, MeshSnapshot &snapshot)
+{
+    // Capture both transforms before accessing the evaluated mesh. A space warp
+    // can move vertices into world space and leave an identity post-WSM matrix.
+    const Matrix3 evaluated = node->GetObjTMAfterWSM(time), original = node->GetObjTMBeforeWSM(time);
+    const Matrix3 toLocal = evaluated == original ? Matrix3() : evaluated * Invert(original);
+    Object *object = node->EvalWorldState(time).obj;
+    Require(object && object->SuperClassID() == GEOMOBJECT_CLASS_ID && object->CanConvertToType(triObjectClassID),
+            "选中节点不是可转为三角形的网格。");
+    auto *tri = static_cast<TriObject *>(object->ConvertToType(time, triObjectClassID));
+    Require(tri, "无法读取三角网格。");
+    const auto deleteConverted = [object](TriObject *temp) { if (temp != object) temp->DeleteThis(); };
+    std::unique_ptr<TriObject, decltype(deleteConverted)> owner(tri, deleteConverted);
+    Mesh &mesh = tri->GetMesh();
+    const int vertices = mesh.getNumVerts(), faces = mesh.getNumFaces();
+    Require(vertices > 0 && faces > 0, "网格没有顶点或三角面。");
+    const bool flip = ReverseFaceOrder(toLocal, MeshKind::Collision);
+    snapshot.positions.reserve(vertices);
+    snapshot.triangles.reserve(faces);
+    for (int i = 0; i < vertices; ++i)
+    {
+        PaintProgress(i);
+        const Point3 p = Reflect(mesh.verts[i] * toLocal);
+        snapshot.positions.push_back(Components(Point3(float(p.x * cm), float(p.y * cm), float(p.z * cm))));
+    }
+    for (int i = 0; i < faces; ++i)
+    {
+        PaintProgress(i);
+        const auto &v = mesh.faces[i].v;
+        Require(v[0] < static_cast<DWORD>(vertices) && v[1] < static_cast<DWORD>(vertices) &&
+                    v[2] < static_cast<DWORD>(vertices), "网格的三角面索引越界。");
+        snapshot.triangles.push_back({v[0], v[flip ? 2 : 1], v[flip ? 1 : 2]});
+    }
+    return {HullArrayDigest(snapshot.positions), HullArrayDigest(snapshot.triangles)};
+}
+} // namespace
+
+Json WySelectedHullNodes()
+{
+    MainThread();
+    auto *core = GetCOREInterface();
+    Json nodes = Json::array();
+    for (int i = 0; i < core->GetSelNodeCount(); ++i)
+        nodes.push_back(SelectedHullKey(core->GetSelNode(i)));
+    return {{"epoch", selectionEpoch}, {"time", core->GetTime()}, {"cm", Cm()}, {"nodes", std::move(nodes)}};
+}
+
+WySelectedHullInput WyReadSelectedHullInputs(const Json &selection, const WySceneCall &onMain)
+{
+    WySelectedHullInput input;
+    input.state = selection;
+    input.state.erase("nodes");
+    auto &sources = input.state["sources"] = Json::object();
+    for (const auto &key : selection.at("nodes"))
+    {
+        const auto &name = key.at("name").get_ref<const std::string &>();
+        MeshSnapshot geometry;
+        try
+        {
+            Json stamp = onMain([&] {
+                CheckHullContext(selection);
+                return CaptureSelectedHull(SelectedHullNode(key), selection.at("time"), selection.at("cm"), geometry);
+            });
+            const auto id = std::to_string(input.items.size());
+            input.items.push_back({{"id", id}, {"name", name}, {"positions", geometry.positions},
+                                   {"triangles", geometry.triangles}});
+            sources[id] = {{"key", key}, {"stamp", std::move(stamp)}};
+        }
+        catch (const WyMaxSceneChanged &) { throw; }
+        catch (const std::exception &ex) { input.errors.push_back(name + "：" + ex.what()); }
+    }
+    return input;
+}
+
+std::size_t WyReplaceSelectedWithHulls(const Json &state, const Json &results, const WySceneCall &onMain,
+                                      std::vector<std::string> &errors)
+{
+    return onMain([&] {
+        CheckHullContext(state);
+        struct Prepared
+        {
+            INode *node;
+            std::unique_ptr<SingleRefMaker> hull;
+            int pipelineRef;
+        };
+        std::vector<Prepared> prepared;
+        for (const auto &result : results)
+        {
+            const auto &source = state.at("sources").at(result.at("id").get_ref<const std::string &>());
+            const auto &key = source.at("key");
+            const auto &name = key.at("name").get_ref<const std::string &>();
+            try
+            {
+                if (result.contains("error"))
+                    Fail(result.at("error").get<std::string>());
+                auto *node = SelectedHullNode(key);
+                MeshSnapshot live;
+                Require(CaptureSelectedHull(node, state.at("time"), state.at("cm"), live) == source.at("stamp"),
+                        "等待 UE 期间网格已改变，已保留当前网格。");
+                // Geometry-only input and output; ignore render channels on the source.
+                CheckMesh(result, nullptr);
+                Require(result.at("positions").size() >= 4 && result.at("triangles").size() >= 4,
+                        "UE 返回的凸包没有体积。");
+                int pipelineRef = -1;
+                if (node->GetObjOrWSMRef() != node->GetObjectRef())
+                {
+                    // A WSM lives above the object reference. Replace its whole pipeline
+                    // so the baked mesh is not deformed twice; retain that pipeline for Undo.
+                    pipelineRef = node->FindRef(node->GetObjOrWSMRef());
+                    Require(pipelineRef >= 0, "无法定位世界空间修改器堆栈。");
+                }
+                auto *tri = BuildMesh(result, Matrix3(), MeshKind::Collision);
+                auto owner = std::make_unique<SingleRefMaker>(tri);
+                Require(CollisionFacesPointOut(tri->GetMesh()), "Max 精度下凸包存在退化或向内的面。");
+                prepared.push_back({node, std::move(owner), pipelineRef});
+            }
+            catch (const std::exception &ex) { errors.push_back(name + "：" + ex.what()); }
+        }
+        if (!prepared.empty())
+        {
+            SceneBatch hold;
+            for (const auto &entry : prepared)
+                ReplaceObject(entry.node, static_cast<Object *>(entry.hull->GetRef()), entry.pipelineRef);
+            hold.Accept(L"塌陷为 UE 碰撞体");
+        }
+        return Json(prepared.size());
+    }).get<std::size_t>();
 }

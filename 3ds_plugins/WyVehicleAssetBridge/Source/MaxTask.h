@@ -34,7 +34,7 @@ class WyMaxTaskRunner final
     void Finish();
     WyBridgeClient& client_;
     std::unique_ptr<WyMaxSceneChanges> sceneChanges_;
-    HWND dialog_ = nullptr, bar_ = nullptr, hostToEnable_ = nullptr;
+    HWND dialog_ = nullptr, bar_ = nullptr, cancelWait_ = nullptr, hostToEnable_ = nullptr;
     HFONT font_ = nullptr;
     std::thread worker_;
     std::atomic<bool> cancelled_{false};
@@ -42,6 +42,8 @@ class WyMaxTaskRunner final
     std::packaged_task<nlohmann::json()> pending_;
     std::wstring phase_, displayedPhase_;
     std::size_t done_ = 0, total_ = 0;
+    int queuePosition_ = 0;
+    bool waitCancelRequested_ = false;
     bool showProgress_ = true, progressPosted_ = false, marquee_ = false;
     std::function<void(const std::string&)> complete_;
     std::string error_;

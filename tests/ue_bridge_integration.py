@@ -24,7 +24,7 @@ import sys
 import time
 import traceback
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -588,22 +588,24 @@ class EditorSession:
         check(ready.exists() and ready.read_text() == self.identifier, "Editor Python helper did not initialize")
         print(f"Owned UE editor ready (PID {self.process.pid}, port {port}); evidence: {self.directory}", flush=True)
 
-    def receive(self, count):
+    def receive(self, count, peer=None):
+        connection = self.connection if peer is None else peer
         data = bytearray()
         while len(data) < count:
-            chunk = self.connection.recv(count - len(data))
+            chunk = connection.recv(count - len(data))
             if not chunk:
                 raise ConnectionError("UE closed the bridge connection")
             data.extend(chunk)
         return data
 
-    def call(self, request, success=True):
+    def call(self, request, success=True, *, peer=None):
+        connection = self.connection if peer is None else peer
         payload = json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8")
         check(len(payload) <= MAX_FRAME, "Test request exceeds bridge limit")
-        self.connection.sendall(struct.pack(">I", len(payload)) + payload)
-        size = struct.unpack(">I", self.receive(4))[0]
+        connection.sendall(struct.pack(">I", len(payload)) + payload)
+        size = struct.unpack(">I", self.receive(4, connection))[0]
         check(0 < size <= MAX_FRAME, "Invalid response length")
-        response = json.loads(self.receive(size))
+        response = json.loads(self.receive(size, connection))
         with (self.directory / "protocol.jsonl").open("a", encoding="utf-8") as log:
             log.write(json.dumps({"request": request, "response": response}, ensure_ascii=False) + "\n")
         if success:
@@ -1230,7 +1232,105 @@ def check_mesh_lod_screens(session, skeleton):
                     near(session.command("MESH_LOD_SCREENS", mesh=path)["sizes"][1:], artist[1:], path)
 
 
+def check_concurrent_sessions(session):
+    car = {"type": "SportsCar", "name": "PeerQA" + session.identifier[:8], "variant": "Base"}
+    other = dict(car, name=car["name"] + "Other")
+    hub = mesh("LOD0_Hub_0000", "staticMesh", seed=2)
+    write = {"op": "write", "vehicle": car, "items": [hub], "expected": {hub["id"]: ""}, "incremental": True}
+
+    with ExitStack() as stack:
+        def open_peer(index, name):
+            sock = stack.enter_context(socket.create_connection(("127.0.0.1", session.info["port"]), timeout=5))
+            hello = session.call({"op": "hello", "maxPid": os.getpid() * 8 + index, "vehicleName": name}, peer=sock)
+            check(hello.get("multiClient") and hello.get("taskQueue"), str(hello))
+            return sock
+
+        def ctl(peer, op, task, expected):
+            answer = session.call({"op": op, "taskId": task}, success=False, peer=peer)
+            if expected is None:
+                check(not answer["ok"], f"{op} unexpectedly allowed: {answer}")
+            else:
+                check(answer.get("state") == expected and answer["ok"], f"{op}: {answer}")
+            return answer
+
+        with session.case("Five identified clients can connect together, change names and keep independent subscriptions"):
+            a, b, c, d, e = [open_peer(i, car["name"]) for i in range(5)]
+            session.call({"op": "sessionInfo", "vehicleName": other["name"]}, peer=c)
+            def seed(peer, vehicle):
+                return session.call({"op": "read", "vehicle": vehicle, "incremental": True}, peer=peer)["cursor"]
+            seed(a, car)
+            before_b, before_c = seed(b, car), seed(c, other)
+            for peer in (a, b, c, d, e):
+                session.call({"op": "ping"}, peer=peer)
+
+        with session.case("FIFO waits are cancellable through handoff and running work cannot be cancelled or stolen"):
+            ctl(a, "beginTask", "a", "running")
+            check(ctl(b, "beginTask", "b", "queued")["position"] == 1, "Wrong first position")
+            check(ctl(c, "beginTask", "c", "queued")["position"] == 2, "Wrong second position")
+            ctl(a, "cancelTask", "a", None)
+            ctl(c, "startTask", "c", None)
+            check(not session.call(dict(write, taskId="a"), False, peer=b)["ok"], "Another peer used the owner's ticket")
+            check(not session.call(dict(write, incremental=False), False)["ok"], "Legacy write bypassed the queue")
+            ctl(b, "cancelTask", "b", "cancelled")
+            ctl(a, "endTask", "a", "finished")
+            ctl(c, "taskStatus", "c", "ready")
+            ctl(c, "cancelTask", "c", "cancelled")
+            check(not session.read(car), "A cancelled or rejected transfer wrote an asset")
+
+        with session.case("A same-vehicle write reaches its second client, preserves conflict checks and leaves another car untouched"):
+            ctl(a, "beginTask", "write", "running")
+            session.call(dict(write, taskId="write"), peer=a)
+            ctl(a, "endTask", "write", "finished")
+            deadline = time.monotonic() + 6
+            while True:
+                delta = session.call({"op": "changes", "vehicle": car, "cursor": before_b}, peer=b)
+                if delta["items"] or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+            check([v["id"] for v in delta["items"]] == [hub["id"]], f"Wrong peer delta: {delta}")
+            isolated = session.call({"op": "changes", "vehicle": other, "cursor": before_c}, peer=c)
+            check(not isolated["items"] and not isolated["removed"] and not isolated["reset"], str(isolated))
+            ctl(b, "beginTask", "stale", "running")
+            check(not session.call(dict(write, taskId="stale"), False, peer=b)["ok"], "Stale write succeeded")
+            ctl(b, "endTask", "stale", "finished")
+
+        with session.case("Disconnecting a waiting client and closing the owner release only their tickets"):
+            ctl(a, "beginTask", "owner", "running")
+            ctl(b, "beginTask", "waiting", "queued")
+            ctl(c, "beginTask", "next", "queued")
+            session.call({"op": "disconnect"}, peer=b)
+            a.close()
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                status = session.call({"op": "taskStatus", "taskId": "next"}, peer=c)
+                if status["state"] == "ready":
+                    break
+                time.sleep(0.1)
+            ctl(c, "startTask", "next", "running")
+            ctl(c, "endTask", "next", "finished")
+            session.call({"op": "ping"}, peer=e)
+
+        with session.case("An idle peer expires; heartbeat traffic keeps a different peer and its queue entry live"):
+            session.call({"op": "ping"}, peer=d)
+            ctl(d, "beginTask", "silent", "running")
+            ctl(e, "beginTask", "healthy", "queued")
+            limits = session.call({"op": "hello"}, peer=e)
+            deadline = time.monotonic() + limits["heartbeatTimeoutSeconds"] + 5
+            while time.monotonic() < deadline:
+                session.call({"op": "ping"}, peer=e)
+                if session.call({"op": "taskStatus", "taskId": "healthy"}, peer=e)["state"] == "ready":
+                    break
+                time.sleep(min(1, limits["heartbeatSeconds"]))
+            ctl(e, "startTask", "healthy", "running")
+            ctl(e, "endTask", "healthy", "finished")
+            try:
+                check(d.recv(1) == b"", "Silent peer was not disconnected")
+            except ConnectionResetError:
+                pass
+
+
 def run_suite(session):
+    check_concurrent_sessions(session)
     check_blueprint_creation(session)
     check_static_mesh_names(session)
     vehicle = {"type": "SportsCar", "name": "Regression" + session.identifier[:8], "variant": "Base"}
@@ -1363,6 +1463,27 @@ def run_suite(session):
         assert_protected(after_batch, session.read(vehicle))
         check("BodyCollider" not in session.read(vehicle), "Building hulls wrote PhysicsAsset")
         check(not list((session.directory / "Content").rglob("*.uasset")), "An operation saved assets without request")
+
+    with session.case("Selection collapse uses the physics hull surface, isolates invalid selections, and creates no assets"):
+        check(session.call({"op": "hello"}).get("collapseHulls"), "Missing selection-collapse capability")
+        solid = dict(concave_prism("MirrorFL"), id="31")
+        solid["positions"].append([10000, 10000, 10000])  # unreferenced construction point
+        flat = dict(id="32", name="Flat", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]], triangles=[[0, 1, 2]])
+        broken = dict(flat, id="33", triangles=[[0, 1, 99]])
+        other = dict(concave_prism("MirrorFL", offset=(100, 0, 0)), id="34")
+        outputs = session.call({"op": "collapseHulls", "items": [solid, flat, broken, other]})["items"]
+        by_id = {result["id"]: result for result in outputs}
+        check(len(outputs) == len(by_id) == 4 and by_id["32"].get("error") and by_id["33"].get("error"),
+              "Invalid selections must be reported independently")
+        for original, points in ((solid, solid["positions"][:-1]), (other, other["positions"])):
+            hull = by_id[original["id"]]
+            check(hull["name"] == original["name"] and all(point in points for point in hull["positions"]),
+                  "Hull mixed selections or included an unused vertex")
+            verify_convex(hull, points)
+        again = session.call({"op": "collapseHulls", "items": [by_id["31"]]})["items"]
+        check(again == [by_id["31"]], "A second collapse changed a valid editor convex surface")
+        assert_protected(after_batch, session.read(vehicle))
+        check(not list((session.directory / "Content").rglob("*.uasset")), "Selection collapse saved an asset")
 
     with session.case("Each advanced hull control simplifies whole, split, and spoiler hulls independently"):
         defaults = {"maxHullVertices": -1, "degenerateEdgeTolerance": 0, "skipAtHullDistanceAbsolute": 0,
