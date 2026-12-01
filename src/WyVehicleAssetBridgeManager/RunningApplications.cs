@@ -48,7 +48,7 @@ namespace WyVehicleAssetBridge.Setup
                             DateTime started = process.StartTime.ToUniversalTime();
                             string created = Convert.ToString(row["CreationDate"]);
                             if (String.IsNullOrWhiteSpace(created))
-                                Unknown(app, "无法读取进程创建时间，不能自动关闭。");
+                                Unknown(app, "无法读取进程创建时间，请手动检查并关闭。");
                             else
                             {
                                 try
@@ -57,14 +57,14 @@ namespace WyVehicleAssetBridge.Setup
                                     if (Math.Abs((started - snapshotStarted).TotalMilliseconds) >= 1) continue;
                                     app.StartedUtc = started;
                                 }
-                                catch (ArgumentException) { Unknown(app, "进程创建时间无效，不能自动关闭。"); }
-                                catch (FormatException) { Unknown(app, "进程创建时间无效，不能自动关闭。"); }
+                                catch (ArgumentException) { Unknown(app, "进程创建时间无效，请手动检查并关闭。"); }
+                                catch (FormatException) { Unknown(app, "进程创建时间无效，请手动检查并关闭。"); }
                             }
                         }
                     }
                     catch (ArgumentException) { continue; }
                     catch (InvalidOperationException) { continue; }
-                    catch (Win32Exception) { Unknown(app, "无法核对进程创建时间，不能自动关闭。"); }
+                    catch (Win32Exception) { Unknown(app, "无法核对进程创建时间，请手动检查并关闭。"); }
                     result.Add(app);
                 }
             }

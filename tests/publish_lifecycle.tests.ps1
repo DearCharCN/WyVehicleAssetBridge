@@ -1,4 +1,4 @@
-# Exercises the production pipeline/config source with fake compiler packages and
+# Exercises the production pipeline source with fake compiler packages and
 # a deterministic process guard. No real UE/Max process, UI or deployment is used.
 param([string]$AssemblyPath = '')
 $ErrorActionPreference = 'Stop'
@@ -12,12 +12,22 @@ Assert-TestChild $testRoot $buildRoot
 New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
 $script:passed = 0
 $script:failed = 0
+$script:lastLifecycleResult = $null
 function Test-Case([string]$Name, [scriptblock]$Action) {
+    $script:lastLifecycleResult = $null
     try { & $Action; $script:passed++; Write-Host "PASS $Name" }
-    catch { $script:failed++; Write-Host "FAIL $Name : $($_.Exception.Message)"; Write-Host $_.ScriptStackTrace }
+    catch {
+        $script:failed++
+        Write-Host "FAIL $Name : $($_.Exception.Message)"
+        Write-Host $_.ScriptStackTrace
+        if ($null -ne $script:lastLifecycleResult) {
+            Write-Host ($script:lastLifecycleResult | ConvertTo-Json -Depth 6)
+        }
+    }
 }
 $harnessSource = @'
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -42,41 +52,18 @@ namespace WyVehicleAssetBridge.Setup
     internal static class LifecycleHarness
     {
         private static void Check(bool value, string message) { if (!value) throw new Exception(message); }
-        private static void CheckPreference(string root)
-        {
-            string file = LocalConfig.FileName(root);
-            string original = File.ReadAllText(file);
-            Check(!LocalConfig.ReopenUEAfterPublish(root), "Missing reopen preference must default to false");
-            foreach (bool enabled in new[] { true, false, true, true, false })
-            {
-                LocalConfig.SaveReopenUEAfterPublish(root, enabled);
-                Check(LocalConfig.ReopenUEAfterPublish(root) == enabled, "Reopen preference was not persisted");
-            }
-            string[] lines = File.ReadAllLines(file);
-            Check(lines.Count(l => l.Trim().StartsWith("ReopenAfterPublish=", StringComparison.OrdinalIgnoreCase)) == 1,
-                "Repeated saves duplicated the preference");
-            string remaining = String.Join("\n", lines.Where(l => !l.Trim().StartsWith("ReopenAfterPublish=", StringComparison.OrdinalIgnoreCase)));
-            Check(remaining.TrimEnd('\n') == original.Replace("\r\n", "\n").TrimEnd('\n'),
-                "Saving the boolean altered comments, unrelated fields or unknown settings");
-        }
-
         private static int Main(string[] args)
         {
             string root = args[0], scenario = args[1];
-            if (scenario == "preference")
-            {
-                CheckPreference(root);
-                Console.WriteLine("{\"PreferencePassed\":true}");
-                return 0;
-            }
             RunningApplications.Scenario = scenario;
             int callbacks = 0;
             var snapshots = new List<string>();
+            var messages = new ConcurrentQueue<string>();
             PublishRunResult result = null;
             string error = "";
             try
             {
-                result = new BuildPipeline(root, null, delegate(string _) { }).Run("Both", scenario == "build-only", scenario == "check", false,
+                result = new BuildPipeline(root, null, messages.Enqueue).Run("Both", scenario == "build-only", scenario == "check", false,
                     delegate(List<BuildTarget> targets)
                     {
                         callbacks++;
@@ -107,7 +94,7 @@ namespace WyVehicleAssetBridge.Setup
                 Returned = result != null, Published = result == null ? null : result.Published,
                 Cancelled = result != null && result.Cancelled,
                 Callbacks = callbacks, Guards = RunningApplications.Calls,
-                Trace = RunningApplications.Trace, Snapshots = snapshots, Error = error
+                Trace = RunningApplications.Trace, Snapshots = snapshots, Error = error, Messages = messages.ToArray()
             }));
             return 0;
         }
@@ -124,7 +111,8 @@ function Reset-Fixture([string[]]$Targets = @('UE','Max'), [string]$Failure = ''
 function Invoke-Lifecycle([string]$Scenario) {
     $run = Invoke-TestProcess $harness @($fixture.Root,$Scenario) $fixture.Root -TimeoutSeconds 50
     Assert-TestTrue ($run.ExitCode -eq 0) ('Lifecycle harness failed: ' + $run.Output)
-    return ($run.Output.Trim() | ConvertFrom-Json)
+    $script:lastLifecycleResult = $run.Output.Trim() | ConvertFrom-Json
+    return $script:lastLifecycleResult
 }
 function Assert-Deployed([string]$UE, [string]$Max) {
     Assert-TestTrue ((Read-TestVersion $fixture.DeployUE) -eq $UE) 'Unexpected UE deployment.'
@@ -215,12 +203,6 @@ try {
         Assert-TestTrue ($result.Returned -and $result.Callbacks -eq 0 -and $result.Guards -eq 0 -and @($result.Published).Count -eq 0) 'Check entered the lifecycle flow.'
         Assert-NotBuilt
         Assert-Deployed 'old' 'old'
-    }
-    Test-Case 'Reopen preference defaults off and preserves comments/unknown INI settings' {
-        $original = [IO.File]::ReadAllText($fixture.Config)
-        Write-TestFile $fixture.Config ("; preserve this comment`r`n" + $original + "`r`n[Custom]`r`nKeepMe=unchanged`r`n")
-        $result = Invoke-Lifecycle 'preference'
-        Assert-TestTrue $result.PreferencePassed 'Preference round-trip failed.'
     }
 } finally {
     Remove-TestTree $testRoot $buildRoot

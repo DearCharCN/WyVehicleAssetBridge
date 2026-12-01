@@ -1,4 +1,4 @@
-# Exercise the real modal dialog using mock process/preference callbacks.
+# Exercise the real modal dialog using mock process callbacks.
 # Only these short-lived test dialogs are clicked; no Max or UE process is touched.
 param([string]$AssemblyPath = '')
 $ErrorActionPreference = 'Stop'
@@ -21,7 +21,6 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Windows.Forms.dll,System.Drawing.dll -TypeDefinition @'
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.Reflection;
 using System.Windows.Forms;
@@ -43,10 +42,10 @@ public static class PublishCloseDialogTests
         return (T)matches[0];
     }
 
-    private static int CheckBoxCount(System.Windows.Forms.Control parent)
+    private static int ControlCount<T>(System.Windows.Forms.Control parent) where T : System.Windows.Forms.Control
     {
-        int count = parent is CheckBox ? 1 : 0;
-        foreach (System.Windows.Forms.Control child in parent.Controls) count += CheckBoxCount(child);
+        int count = parent is T ? 1 : 0;
+        foreach (System.Windows.Forms.Control child in parent.Controls) count += ControlCount<T>(child);
         return count;
     }
 
@@ -118,7 +117,7 @@ public static class PublishCloseDialogTests
             var arguments = new object[] { null, new Func<bool>(delegate { ++checks; return running; }) };
             var result = InvokeDialog("ConfirmMax", arguments,
                 delegate(Form dialog) {
-                    Assert(CheckBoxCount(dialog) == 0, "Max must not offer automatic reopen.");
+                    Assert(ControlCount<CheckBox>(dialog) == 0, "Max must not offer automatic reopen.");
                     Assert(Control<Button>(dialog, "ConfirmPublishClose").Text == "\u6211\u5df2\u5173\u95ed", "Wrong Max confirm caption.");
                     Assert(Control<Button>(dialog, "CancelPublishClose").Text == "\u4e0d\u53d1\u5e03", "Wrong Max cancel caption.");
                     Control<Button>(dialog, "ConfirmPublishClose").PerformClick();
@@ -144,75 +143,56 @@ public static class PublishCloseDialogTests
             Assert(!(bool)result, "Max window close returned success.");
         });
 
-        Case("UE manual close rechecks and never reopens or changes preference", delegate {
-            bool running = true, savedPreference = true;
-            int checks = 0, saves = 0;
-            var arguments = new object[] { null, true,
-                new Action<bool>(delegate(bool value) { ++saves; savedPreference = value; }),
-                new Func<bool>(delegate { ++checks; return running; }), false };
+        Case("UE offers only manual confirmation and cancellation; process recheck blocks until closed", delegate {
+            bool running = true;
+            int checks = 0;
+            var arguments = new object[] { null, new Func<bool>(delegate { ++checks; return running; }) };
             var result = InvokeDialog("ConfirmUE", arguments,
                 delegate(Form dialog) {
+                    Assert(ControlCount<Button>(dialog) == 2, "UE must offer only manual confirmation and cancellation.");
+                    Assert(ControlCount<CheckBox>(dialog) == 0, "UE must not offer automatic reopen.");
+                    Assert(dialog.Controls.Find("ConfirmPublishClose", true).Length == 0, "UE still offers automatic close.");
+                    Assert(Control<Button>(dialog, "ConfirmManualUEClose").Text == "\u6211\u5df2\u624b\u52a8\u5173\u95ed", "Wrong UE confirm caption.");
+                    Assert(Control<Button>(dialog, "CancelPublishClose").Text == "\u4e0d\u53d1\u5e03", "Wrong UE cancel caption.");
                     Control<Button>(dialog, "ConfirmManualUEClose").PerformClick();
                     AssertStillOpen(dialog);
-                    Assert(Control<CheckBox>(dialog, "ReopenUEAfterPublish").Checked, "Manual retry changed the checkbox.");
+                    Assert(checks == 1, "First click did not recheck UE.");
                 },
                 delegate(Form dialog) {
                     running = false;
                     Control<Button>(dialog, "ConfirmManualUEClose").PerformClick();
                 });
-            Assert(result.ToString() == "Manual" && !(bool)arguments[4], "Manual close enabled automatic reopen.");
-            Assert(checks == 2 && saves == 0 && savedPreference, "Manual close changed saved preference or skipped recheck.");
+            Assert((bool)result && checks == 2, "UE did not confirm after the second recheck.");
         });
 
-        Case("UE automatic close preserves initially checked reopen preference", delegate {
-            int saves = 0, checks = 0;
-            var arguments = new object[] { null, true, new Action<bool>(delegate { ++saves; }),
-                new Func<bool>(delegate { ++checks; return true; }), false };
-            var result = InvokeDialog("ConfirmUE", arguments,
-                delegate(Form dialog) { Control<Button>(dialog, "ConfirmPublishClose").PerformClick(); });
-            Assert(result.ToString() == "Automatic" && (bool)arguments[4], "Automatic close lost selected reopen.");
-            Assert(saves == 0 && checks == 0, "Automatic confirmation unexpectedly saved preferences or performed manual close verification.");
-        });
-
-        Case("UE checkbox changes save immediately, including cancellation", delegate {
-            var saved = new List<bool>();
-            var arguments = new object[] { null, false, new Action<bool>(delegate(bool value) { saved.Add(value); }),
-                new Func<bool>(delegate { return true; }), false };
+        Case("UE process query failure keeps the dialog open and allows retry", delegate {
+            int checks = 0;
+            var arguments = new object[] { null, new Func<bool>(delegate {
+                if (++checks == 1) throw new InvalidOperationException("Simulated process query failure");
+                return false;
+            }) };
             var result = InvokeDialog("ConfirmUE", arguments,
                 delegate(Form dialog) {
-                    var checkbox = Control<CheckBox>(dialog, "ReopenUEAfterPublish");
-                    checkbox.Checked = true;
-                    Assert(saved.Count == 1 && saved[0], "Checking did not save immediately.");
-                    checkbox.Checked = false;
-                    Assert(saved.Count == 2 && !saved[1], "Unchecking did not save immediately.");
-                    Control<Button>(dialog, "CancelPublishClose").PerformClick();
-                });
-            Assert(result.ToString() == "Cancel" && !(bool)arguments[4], "UE cancellation returned a publish action.");
-        });
-
-        Case("UE preference write failure blocks automatic action but allows manual close", delegate {
-            int saves = 0, checks = 0;
-            var arguments = new object[] { null, false,
-                new Action<bool>(delegate { ++saves; throw new System.IO.IOException("Simulated INI write failure"); }),
-                new Func<bool>(delegate { ++checks; return false; }), false };
-            var result = InvokeDialog("ConfirmUE", arguments,
-                delegate(Form dialog) {
-                    Control<CheckBox>(dialog, "ReopenUEAfterPublish").Checked = true;
-                    AssertStillOpen(dialog);
-                    Assert(!Control<Button>(dialog, "ConfirmPublishClose").Enabled, "Automatic action is enabled after failed preference save.");
-                    Assert(Control<Button>(dialog, "ConfirmManualUEClose").Enabled, "Manual action was disabled by preference save failure.");
-                    Control<Button>(dialog, "ConfirmPublishClose").PerformClick();
-                    AssertStillOpen(dialog);
                     Control<Button>(dialog, "ConfirmManualUEClose").PerformClick();
-                });
-            Assert(result.ToString() == "Manual" && !(bool)arguments[4] && saves == 1 && checks == 1,
-                "Manual fallback did not preserve failed-save behavior.");
+                    AssertStillOpen(dialog);
+                    Assert(Control<Label>(dialog, "PublishCloseStatus").Text.Contains("Simulated process query failure"),
+                        "Process query error was not shown.");
+                    Assert(Control<Button>(dialog, "ConfirmManualUEClose").Enabled, "Query error disabled retry.");
+                },
+                delegate(Form dialog) { Control<Button>(dialog, "ConfirmManualUEClose").PerformClick(); });
+            Assert((bool)result && checks == 2, "UE retry did not recheck and confirm.");
         });
 
-        Case("UE window close cancels and does not reopen", delegate {
-            var arguments = new object[] { null, true, new Action<bool>(delegate { }), new Func<bool>(delegate { return false; }), false };
+        Case("UE do not publish cancels without checking processes", delegate {
+            var result = InvokeDialog("ConfirmUE", new object[] { null, new Func<bool>(delegate { throw new Exception("Unexpected process check"); }) },
+                delegate(Form dialog) { Control<Button>(dialog, "CancelPublishClose").PerformClick(); });
+            Assert(!(bool)result, "UE cancel returned success.");
+        });
+
+        Case("UE window close cancels", delegate {
+            var arguments = new object[] { null, new Func<bool>(delegate { throw new Exception("Unexpected process check"); }) };
             var result = InvokeDialog("ConfirmUE", arguments, delegate(Form dialog) { dialog.Close(); });
-            Assert(result.ToString() == "Cancel" && !(bool)arguments[4], "UE window close returned a publish action.");
+            Assert(!(bool)result, "UE window close returned success.");
         });
 
         Console.WriteLine("Publish close dialog tests: " + passed + " passed, " + failed + " failed.");
