@@ -72,6 +72,41 @@ def bridge_test_tick(delta):
         elif command == "MESH_SKELETON":
             mesh = unreal.find_object(None, data["mesh"], type=unreal.SkeletalMesh)
             response["skeleton"] = mesh.get_editor_property("skeleton").get_path_name()
+        elif command == "MESH_LOD_SCREENS":
+            mesh = unreal.load_asset(data["mesh"])
+            assert mesh.get_path_name().startswith("/Game/Vehicle/SportsCar/ScreenQA")
+            sizes = data.get("set_sizes")
+            if isinstance(mesh, unreal.StaticMesh):
+                editor = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+                if sizes:
+                    assert editor.set_lod_screen_sizes(mesh, sizes)
+                # This API reads the finished static mesh's render data.
+                response["sizes"] = list(editor.get_lod_screen_sizes(mesh))
+                if data.get("compare_auto"):
+                    # A fresh UStaticMesh uses UE's automatic screen sizes. Copy every authored
+                    # LOD into it so the reference includes this mesh's actual reduction error.
+                    reference = unreal.new_object(unreal.StaticMesh)
+                    for lod in range(len(response["sizes"])):
+                        assert editor.set_lod_from_static_mesh(reference, lod, mesh, lod, True) == lod
+                    response["auto_sizes"] = list(editor.get_lod_screen_sizes(reference))
+            else:
+                assert isinstance(mesh, unreal.SkeletalMesh)
+                if sizes:
+                    # Apply a transient editor preset, then detach it so later
+                    # geometry writes cannot reapply it and hide an overwrite.
+                    preset = unreal.new_object(unreal.SkeletalMeshLODSettings)
+                    groups = []
+                    for value in sizes:
+                        group = unreal.SkeletalMeshLODGroupSettings()
+                        group.set_editor_property("screen_size", unreal.PerPlatformFloat(default=value))
+                        groups.append(group)
+                    preset.set_editor_property("lod_groups", groups)
+                    mesh.call_method("SetLODSettings", (preset,))
+                    mesh.call_method("SetLODSettings", (None,))
+                # FSkeletalMeshObject copies both fields from each mesh LOD into its render proxy.
+                lods = mesh.get_editor_property("source_models")
+                response["sizes"] = [lod.get_editor_property("screen_size").get_editor_property("default") for lod in lods]
+                response["hysteresis"] = [lod.get_editor_property("lod_hysteresis") for lod in lods]
         elif command == "VEHICLE_DRIVING_DEFAULTS":
             blueprint = unreal.load_asset(data["blueprint"])
             default_car = unreal.get_default_object(blueprint.generated_class())
@@ -84,6 +119,18 @@ def bridge_test_tick(delta):
                 response["axles"] = {axle.get_name(): [axle.get_editor_property("mMaxSteerAngle"),
                                                        axle.get_editor_property("mHasHandbrake")]
                                      for axle in car.get_components_by_class(unreal.FGearAxle)}
+                response["wheel_bones"] = {wheel.get_name(): str(wheel.get_editor_property("mBoneName"))
+                                           for wheel in car.get_components_by_class(unreal.FGearWheel)}
+                body_mesh = next(c for c in car.get_components_by_class(unreal.SkeletalMeshComponent)
+                                 if c.get_name() == "Mesh Component")
+                anim_class = body_mesh.get_editor_property("anim_class")
+                response["anim_class"] = anim_class.get_path_name() if anim_class else None
+                response["attachments"] = {}
+                for component in car.get_components_by_class(unreal.StaticMeshComponent):
+                    asset = component.get_editor_property("static_mesh")
+                    if asset and asset.get_outermost().get_path_name() in data["wheel_meshes"]:
+                        response["attachments"][component.get_name()] = [
+                            asset.get_name(), str(component.get_attach_socket_name()), component.get_attach_parent() == body_mesh]
             finally:
                 actors.destroy_actor(car)
         elif command == "SET_PHYSICS_BINDINGS":
@@ -638,7 +685,10 @@ def check_blueprint_creation(session):
                  "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]}
     root = item("skeleton", "Root", 0, {"bones": [base_bone, dict(base_bone, name="Body", parent="Root")]})
     bones = root["data"]["bones"]
-    bones.extend(dict(base_bone, name="D_Wheel" + side, parent="Root") for side in ("FL", "FR", "BL", "BR"))
+    for side in ("FL", "FR", "BL", "BR"):
+        brake = "D_Brake" + side
+        bones.extend([dict(base_bone, name=brake, parent="Body"),
+                      dict(base_bone, name="D_Wheel" + side, parent=brake)])
     items = [root, mesh("LOD0_Body"), *(mesh("LOD0_" + part, "staticMesh") for part in parts)]
 
     def write(values):
@@ -659,6 +709,17 @@ def check_blueprint_creation(session):
         answer = write(missing)
         check(not answer["ok"] and all(key in answer["error"] for key in ("D_WheelBR", "BrakeR")), str(answer))
         check(not any(classes().values()) and not list(content.rglob("*.uasset")), "Preflight left assets")
+
+    with session.case("Missing caliper bones are reported before any vehicle assets are created"):
+        for side in ("FL", "FR", "BL", "BR"):
+            missing = copy.deepcopy(items)
+            brake = "D_Brake" + side
+            rig = missing[0]["data"]["bones"]
+            rig[:] = [bone for bone in rig if bone["name"] != brake]
+            next(bone for bone in rig if bone["name"] == "D_Wheel" + side)["parent"] = "Body"
+            answer = write(missing)
+            check(not answer["ok"] and brake in answer["error"], str(answer))
+        check(not any(classes().values()) and not list(content.rglob("*.uasset")), "Brake preflight left assets")
 
     parent_path = "/Script/UnrealSharp.WYAutomobileCS_C"
     if not session.command("INSPECT", paths=[parent_path])["classes"][parent_path]:
@@ -686,10 +747,20 @@ def check_blueprint_creation(session):
         check(not any(classes().values()), "One undo did not remove the complete vehicle")
         session.command("REDO")
         check(classes() == present, "One redo did not restore the complete vehicle")
-        driving = session.command("VEHICLE_DRIVING_DEFAULTS", blueprint=packages[0])
+        driving = session.command("VEHICLE_DRIVING_DEFAULTS", blueprint=packages[0], wheel_meshes=packages[4:])
         check(driving["default_ai_disabled"] and driving["ai_disabled"] and driving["orbit_cameras"] == 1 and
               driving["axles"]["Front Axle"] == [60.0, True] and driving["axles"]["Rear Axle"][1],
               f"Unexpected generated vehicle driving defaults: {driving}")
+        check(driving["anim_class"] == paths[1] + "_C", f"Wrong mesh animation class: {driving['anim_class']}")
+        expected_wheels = {"Front Wheel Left": "D_WheelFL", "Front Wheel Right": "D_WheelFR",
+                           "Rear Wheel Left": "D_WheelBL", "Rear Wheel Right": "D_WheelBR"}
+        check(driving["wheel_bones"] == expected_wheels, f"Wrong FGear wheel bones: {driving['wheel_bones']}")
+        expected_attachments = {}
+        for side, brake_part in (("FL", "BrakeF"), ("FR", "BrakeF"), ("BL", "BrakeR"), ("BR", "BrakeR")):
+            wheel_bone = "D_Wheel" + side
+            for part, socket_name in (("Hub_0000", wheel_bone), ("Tire_0000", wheel_bone), (brake_part, "D_Brake" + side)):
+                expected_attachments[f"{part}_{wheel_bone}"] = ["SM_" + part, socket_name, True]
+        check(driving["attachments"] == expected_attachments, f"Wrong visual mesh attachments: {driving['attachments']}")
         check(not list(content.rglob("*.uasset")), "First creation or redo saved the vehicle")
 
 
@@ -1109,6 +1180,56 @@ def check_physics_binding(session, vehicle, hull_count):
     check(bindings["body_simulated"] and bindings["simple_as_complex"], f"Incorrect new Body physics defaults: {bindings}")
 
 
+def check_mesh_lod_screens(session, skeleton):
+    for count in (1, 2, 4):
+        name = f"ScreenQA{session.identifier[:8]}L{count}"
+        vehicle = {"type": "SportsCar", "name": name, "variant": "Base"}
+        base = f"/Game/Vehicle/SportsCar/{name}/{name}_Base"
+        paths = [f"{base}/StaticMesh/SM_Hub_0000", f"{base}/SkeletalMesh/SK_{name}"]
+        items = [mesh(f"LOD{lod}_{part}", kind, lod, seed=lod)
+                 for part, kind in (("Hub_0000", "staticMesh"), ("Body", "skeletalPart")) for lod in range(count)]
+        with session.case(f"New static and skeletal meshes with {count} LODs switch at vehicle screen sizes"):
+            session.write(vehicle, [skeleton, *items], {})
+            for path in paths:
+                state = session.command("MESH_LOD_SCREENS", mesh=path, compare_auto=count == 4)
+                sizes = state["sizes"]
+                check(len(sizes) == count, f"{path} has wrong number of LODs: {sizes}")
+                near(sizes[1:3], [1.1, 0.7][:count - 1], path)
+                if "hysteresis" in state:
+                    near(state["hysteresis"][1:3], [0.0] * min(count - 1, 2), path)
+                if count == 4:
+                    check(0 < sizes[3] < 0.7, f"{path} lost its LOD3 transition: {sizes}")
+                    if "auto_sizes" in state:
+                        check(len(state["auto_sizes"]) == count, f"{path} reference LODs: {state}")
+                        check(state["auto_sizes"][0] > 0, f"{path} reference render thresholds not initialized: {state}")
+                        original = state["auto_sizes"][3]
+                        if 0 < original < 0.7:
+                            near(sizes[3], original, f"{path}.LOD3 vs. engine auto")
+                samples = [(1.1001, 0), (1.1, 0), (1.0999, 1), (0.7, 1), (0.6999, 2)]
+                if count == 4:
+                    samples.append((sizes[3] / 2, 3))
+                for projected, expected in samples:
+                    # The standard static scene path includes equality, the skeletal path uses strict comparison.
+                    diameter = struct.unpack("f", struct.pack("f", projected))[0]
+                    candidates = reversed(range(1, count))
+                    if "hysteresis" in state:
+                        actual = next((lod for lod in candidates if diameter < sizes[lod]), 0)
+                    else:
+                        actual = next((lod for lod in candidates if diameter <= sizes[lod]), 0)
+                    check(actual == min(expected, count - 1), f"{path} at {projected} selected LOD{actual} from {sizes}")
+        if count == 4:
+            with session.case("Partial geometry writes preserve artist screen sizes on both mesh types"):
+                artist = [1.5, 0.9, 0.55, 0.21]
+                for path in paths:
+                    near(session.command("MESH_LOD_SCREENS", mesh=path, set_sizes=artist)["sizes"][1:], artist[1:], path)
+                edits = [copy.deepcopy(v) for v in items if v["lod"] == 1]
+                for value in edits:
+                    value["data"]["positions"][1][2] += 1
+                session.write(vehicle, edits, session.read(vehicle))
+                for path in paths:
+                    near(session.command("MESH_LOD_SCREENS", mesh=path)["sizes"][1:], artist[1:], path)
+
+
 def run_suite(session):
     check_blueprint_creation(session)
     check_static_mesh_names(session)
@@ -1131,6 +1252,7 @@ def run_suite(session):
     root = item("skeleton", "Root", 0, {"bones": [
         {"name": "Root", "parent": "", "translation": [0, 0, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]},
         {"name": "Body", "parent": "Root", "translation": [0, 0, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]}]})
+    check_mesh_lod_screens(session, root)
     a0 = mesh("LOD0_DoorModelFL", seed=2)
     b0 = mesh("LOD0_Body", offset=(0, 30, 0), seed=3)
     a1 = mesh("LOD1_DoorModelFL", lod=1, triangle=True, seed=4)

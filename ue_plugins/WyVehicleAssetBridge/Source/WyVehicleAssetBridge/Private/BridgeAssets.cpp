@@ -7,14 +7,17 @@
 #include "BridgeMaterials.h"
 #include "BridgeMeshSlots.h"
 #include "BridgeVehicleBlueprint.h"
+#include "BridgeWheelBindings.h"
 #include "Chaos/Convex.h"
 #include "CompGeom/ConvexHull3.h"
 #include "Editor.h"
 #include "Editor/TransBuffer.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkeletalMeshLODSettings.h"
 #include "Engine/StaticMesh.h"
 #include "Materials/MaterialInterface.h"
 #include "MeshElementRemappings.h"
+#include "Misc/App.h"
 #include "Misc/Change.h"
 #include "Misc/PackageName.h"
 #include "Misc/ScopedSlowTask.h"
@@ -32,8 +35,11 @@
 #include "SkeletalMeshCompiler.h"
 #include "StaticMeshAttributes.h"
 #include "StaticMeshCompiler.h"
+#include "StaticMeshResources.h"
 #include "UObject/Package.h"
 #include "UObject/SoftObjectPath.h"
+
+#include <cmath>
 
 #define LOCTEXT_NAMESPACE "WyVehicleBridgeAssets"
 
@@ -1908,10 +1914,54 @@ struct FMeshState
     TArray<FSkeletalMaterial> SkeletalMaterials;
     TSet<int32> ChangedLods;
     TArray<FMeshBuildSettings> StaticBuild;
+    TArray<FPerPlatformFloat> StaticScreenSizes;
+    bool bAutoStaticScreenSize = false;
+    int32 FirstNewStaticFarLod = INDEX_NONE;
     TArray<FSkeletalMeshLODInfo> SkeletalLodInfo;
     TObjectPtr<USkeleton> Skeleton = nullptr;
     bool Dirty = false;
 };
+
+// Preserve valid project/platform thresholds. If the next one is missing or
+// unreachable, follow UE's half-size progression below the preceding LOD.
+FPerPlatformFloat DescendingScreenSize(FPerPlatformFloat Size, const FPerPlatformFloat& Previous)
+{
+    auto BelowPrevious = [](float Value, float Prior)
+    {
+        return Value > 0.f && Value < Prior ? Value : Prior * 0.5f;
+    };
+    const float Configured = Size.Default;
+    Size.Default = BelowPrevious(Configured, Previous.Default);
+    for (auto& Pair : Size.PerPlatform)
+    {
+        const float* Prior = Previous.PerPlatform.Find(Pair.Key);
+        Pair.Value = BelowPrevious(Pair.Value, Prior ? *Prior : Previous.Default);
+    }
+    for (const auto& Prior : Previous.PerPlatform)
+        if (!Size.PerPlatform.Contains(Prior.Key))
+            Size.PerPlatform.Add(Prior.Key, BelowPrevious(Configured, Prior.Value));
+    return Size;
+}
+
+// ScreenSize belongs to the LOD being entered. LOD0 is the fallback, with
+// an editor value above LOD1 so editing the thresholds will not clamp LOD1.
+FPerPlatformFloat NewLodScreenSize(int32 Lod, const FPerPlatformFloat& Previous,
+                                   const USkeletalMeshLODSettings* SkeletalDefaults)
+{
+    if (Lod == 0)
+        return UStaticMesh::ComputeLODScreenSize(0);
+    FPerPlatformFloat Size;
+    if (Lod <= 2)
+    {
+        const float Boundary = Lod == 1 ? 1.1f : 0.7f;
+        // The static scene visibility pass includes equality on the coarser LOD.
+        Size.Default = SkeletalDefaults ? Boundary : std::nextafter(Boundary, 0.f);
+    }
+    else if (SkeletalDefaults && Lod < SkeletalDefaults->GetNumberOfSettings())
+        Size = SkeletalDefaults->GetSettingsForLODLevel(Lod).ScreenSize;
+    return Lod == 1 ? Size : DescendingScreenSize(Size, Previous);
+}
+
 FMeshState Capture(UObject *Object)
 {
     FMeshState S;
@@ -1924,11 +1974,13 @@ FMeshState Capture(UObject *Object)
         S.StaticMaterials = M->GetStaticMaterials();
         S.Sections = M->GetSectionInfoMap();
         S.OriginalSections = M->GetOriginalSectionInfoMap();
+        S.bAutoStaticScreenSize = M->GetAutoComputeLODScreenSize();
         for (int32 I = 0; I < M->GetNumSourceModels(); ++I)
         {
             auto *D = M->GetMeshDescription(I);
             S.Lods.Add(D ? *D : FMeshDescription());
             S.StaticBuild.Add(M->GetSourceModel(I).BuildSettings);
+            S.StaticScreenSizes.Add(M->GetSourceModel(I).ScreenSize);
         }
     }
     if (auto *M = Cast<USkeletalMesh>(Object))
@@ -1948,12 +2000,25 @@ FMeshState Capture(UObject *Object)
     }
     return S;
 }
-void ApplyMesh(UObject *Object, const FMeshState &S)
+void FinishStaticLodBuild(UStaticMesh* Mesh)
+{
+    TArray<UStaticMesh*> Wait = {Mesh};
+    FStaticMeshCompilingManager::Get().FinishCompilation(Wait);
+    // Without an RHI the renderer skips InitResources, which normally resolves
+    // the LOD thresholds. Use the same headless path as UStaticMesh post-load.
+    if (!FApp::CanEverRender())
+        if (auto* Render = Mesh->GetRenderData())
+            Render->ResolveSectionInfo(Mesh);
+}
+
+void ApplyMesh(UObject *Object, FMeshState &S)
 {
     WyStoreSlotScopes(Object, S.MaterialScopes);
     if (auto *M = Cast<UStaticMesh>(Object))
     {
         M->SetNumSourceModels(S.Lods.Num());
+        const bool bComputeFarLods = S.FirstNewStaticFarLod != INDEX_NONE;
+        M->SetAutoComputeLODScreenSize(S.bAutoStaticScreenSize || bComputeFarLods);
         M->GetStaticMaterials() = S.StaticMaterials;
         M->GetSectionInfoMap() = S.Sections;
         M->GetOriginalSectionInfoMap() = S.OriginalSections;
@@ -1961,16 +2026,31 @@ void ApplyMesh(UObject *Object, const FMeshState &S)
             if (S.ChangedLods.Contains(I))
             {
                 M->GetSourceModel(I).BuildSettings = S.StaticBuild[I];
+                M->GetSourceModel(I).ScreenSize = S.StaticScreenSizes[I];
                 M->CreateMeshDescription(I, FMeshDescription(S.Lods[I]));
                 M->CommitMeshDescription(I);
             }
         if (!S.Lods.IsEmpty())
         {
             M->Build(true);
-            TArray<UStaticMesh *> Wait = {M};
-            FStaticMeshCompilingManager::Get().FinishCompilation(Wait);
+            FinishStaticLodBuild(M);
+            if (bComputeFarLods)
+            {
+                // The first build has the geometric deviation needed by UE's auto
+                // thresholds. Keep its far levels when switching to manual sizes.
+                if (const auto* Render = M->GetRenderData())
+                    for (int32 I = S.FirstNewStaticFarLod; I < S.Lods.Num() && Render->LODResources.IsValidIndex(I); ++I)
+                    {
+                        S.StaticScreenSizes[I] = DescendingScreenSize(Render->ScreenSize[I], S.StaticScreenSizes[I - 1]);
+                        M->GetSourceModel(I).ScreenSize = S.StaticScreenSizes[I];
+                    }
+                M->SetAutoComputeLODScreenSize(false);
+                S.FirstNewStaticFarLod = INDEX_NONE; // Redo reuses the resolved thresholds.
+            }
         }
         M->PostEditChange();
+        if (!S.Lods.IsEmpty() && !FApp::CanEverRender())
+            FinishStaticLodBuild(M);
     }
     if (auto *M = Cast<USkeletalMesh>(Object))
     {
@@ -2730,9 +2810,21 @@ JObject Write(const JObject &R, const FVehicle &V)
         {
             P.Mesh.Lods.AddDefaulted();
             if (Skel)
-                P.Mesh.SkeletalLodInfo.AddDefaulted();
+            {
+                auto& Infos = P.Mesh.SkeletalLodInfo;
+                const auto* Existing = Cast<USkeletalMesh>(P.Object);
+                const auto* Settings = Existing ? Existing->GetDefaultLODSetting() : GetDefault<USkeletalMeshLODSettings>();
+                const FPerPlatformFloat Size = NewLodScreenSize(Lod, Lod ? Infos.Last().ScreenSize : FPerPlatformFloat(), Settings);
+                Infos.AddDefaulted_GetRef().ScreenSize = Size;
+            }
             else
+            {
+                auto& Sizes = P.Mesh.StaticScreenSizes;
+                Sizes.Add(NewLodScreenSize(Lod, Lod ? Sizes.Last() : FPerPlatformFloat(), nullptr));
+                if (Lod >= 3 && !P.Mesh.bAutoStaticScreenSize && P.Mesh.FirstNewStaticFarLod == INDEX_NONE)
+                    P.Mesh.FirstNewStaticFarLod = Lod;
                 P.Mesh.StaticBuild.AddDefaulted();
+            }
         }
         P.Mesh.ChangedLods.Add(Lod);
         if (Skel)
@@ -2829,9 +2921,10 @@ JObject Write(const JObject &R, const FVehicle &V)
         if (!Tire) Missing.Add(TEXT("LOD0_Tire_0000"));
         if (!FrontBrake) Missing.Add(TEXT("LOD0_BrakeF"));
         if (!RearBrake) Missing.Add(TEXT("LOD0_BrakeR（或 BrakeB）"));
-        for (const TCHAR *Bone : {TEXT("D_WheelFL"), TEXT("D_WheelFR"), TEXT("D_WheelBL"), TEXT("D_WheelBR")})
-            if (Ref.FindBoneIndex(Bone) == INDEX_NONE)
-                Missing.Add(Bone);
+        for (const FWyWheelBinding &Wheel : WyVehicleWheels)
+            for (const TCHAR *Bone : {Wheel.WheelBone, Wheel.BrakeBone})
+                if (Ref.FindBoneIndex(Bone) == INDEX_NONE)
+                    Missing.Add(Bone);
         if (!Missing.IsEmpty())
             return Error(TEXT("首次创建车辆蓝图缺少：") + FString::Join(Missing, TEXT("、")));
         VehicleParent = WyResolveVehicleParent(Why);

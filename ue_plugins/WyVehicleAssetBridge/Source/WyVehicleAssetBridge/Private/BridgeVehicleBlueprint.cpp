@@ -1,5 +1,6 @@
 #include "BridgeVehicleBlueprint.h"
 #include "BridgeAssets.h"
+#include "BridgeWheelBindings.h"
 
 #include "Animation/AnimBlueprint.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -19,20 +20,6 @@
 
 namespace
 {
-struct FWheelBinding
-{
-    const TCHAR* Component;
-    const TCHAR* Bone;
-    bool bFront;
-    double Yaw;
-};
-
-constexpr FWheelBinding Wheels[] = {
-    {TEXT("Front Wheel Left"), TEXT("D_WheelFL"), true, 180.},
-    {TEXT("Front Wheel Right"), TEXT("D_WheelFR"), true, 0.},
-    {TEXT("Rear Wheel Left"), TEXT("D_WheelBL"), false, 180.},
-    {TEXT("Rear Wheel Right"), TEXT("D_WheelBR"), false, 0.},
-};
 constexpr const TCHAR* WheelOptions[] = {TEXT("Front Wheel Options"), TEXT("Rear Wheel Options")};
 
 // FGear and the managed vehicle class belong to the destination project. Resolving the
@@ -46,7 +33,7 @@ struct FVehicleDefaults
     UObject* RearAxle = nullptr;
     FFloatProperty* MaxSteerAngle = nullptr;
     FBoolProperty* HasHandbrake = nullptr;
-    UObject* Wheel[UE_ARRAY_COUNT(Wheels)]{};
+    UObject* Wheel[UE_ARRAY_COUNT(WyVehicleWheels)]{};
     UObject* Options[UE_ARRAY_COUNT(WheelOptions)]{};
     FNameProperty* BoneName = nullptr;
     FFloatProperty* Radius = nullptr;
@@ -92,9 +79,9 @@ struct FVehicleDefaults
             Error = TEXT("FGear 车轴缺少最大转向角或手刹属性。");
             return false;
         }
-        for (int32 I = 0; I < UE_ARRAY_COUNT(Wheels); ++I)
+        for (int32 I = 0; I < UE_ARRAY_COUNT(WyVehicleWheels); ++I)
         {
-            Wheel[I] = Component(Wheels[I].Component, TEXT("/Script/FGearPlugin.FGearWheel"));
+            Wheel[I] = Component(WyVehicleWheels[I].Component, TEXT("/Script/FGearPlugin.FGearWheel"));
             if (!Wheel[I])
                 return false;
         }
@@ -172,12 +159,14 @@ bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, 
         Error = TEXT("车辆蓝图需要已生成的车身、轮毂、胎皮、前后刹车和使用同一骨骼的动画蓝图。");
         return false;
     }
-    for (const FWheelBinding& Wheel : Wheels)
-        if (Mesh->GetRefSkeleton().FindBoneIndex(FName(Wheel.Bone)) == INDEX_NONE)
-        {
-            Error = FString::Printf(TEXT("车身骨骼缺少车轮挂点 %s。"), Wheel.Bone);
-            return false;
-        }
+    const FReferenceSkeleton& Skeleton = Mesh->GetRefSkeleton();
+    for (const FWyWheelBinding& Wheel : WyVehicleWheels)
+        for (const TCHAR* Bone : {Wheel.WheelBone, Wheel.BrakeBone})
+            if (Skeleton.FindBoneIndex(FName(Bone)) == INDEX_NONE)
+            {
+                Error = FString::Printf(TEXT("车身骨骼缺少蓝图所需的挂点 %s。"), Bone);
+                return false;
+            }
     float RadiusMeters, WidthMeters;
     if (!MeasureTire(Tire, RadiusMeters, WidthMeters, Error))
         return false;
@@ -204,18 +193,19 @@ bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, 
         CameraNode->SetParent(Defaults.Mesh);
         SCS->AddNode(CameraNode);
     }
-    for (const FWheelBinding& Wheel : Wheels)
+    for (const FWyWheelBinding& Wheel : WyVehicleWheels)
     {
-        const FReferenceSkeleton& Skeleton = Mesh->GetRefSkeleton();
-        const FTransform SocketPose = Skeleton.GetBoneAbsoluteTransform(Skeleton.FindBoneIndex(FName(Wheel.Bone)));
-        // Wheel parts use a shared right-side mounting pivot. Match the WangYue
-        // vehicle-frame orientation, even on rigs whose wheel bones are already turned.
-        const FTransform WheelPose(FRotator(0., Wheel.Yaw, 0.), SocketPose.GetTranslation());
-        const FTransform SocketOffset = WheelPose.GetRelativeTransform(SocketPose);
-        UStaticMesh* Parts[] = {Hub, Tire, Wheel.bFront ? FrontBrake : RearBrake};
-        for (UStaticMesh* Part : Parts)
+        struct FVisualAttachment { UStaticMesh* Mesh; const TCHAR* Bone; };
+        const FVisualAttachment Parts[] = {
+            {Hub, Wheel.WheelBone}, {Tire, Wheel.WheelBone}, {Wheel.bFront ? FrontBrake : RearBrake, Wheel.BrakeBone}
+        };
+        for (const FVisualAttachment& Part : Parts)
         {
-            const FName ComponentName(*FString::Printf(TEXT("%s_%s"), *WyStaticMeshPartName(Part->GetName()), Wheel.Bone));
+            const FName SocketName(Part.Bone);
+            const FTransform SocketPose = Skeleton.GetBoneAbsoluteTransform(Skeleton.FindBoneIndex(SocketName));
+            // Each part starts at its own socket, oriented for the left or right side of the vehicle.
+            const FTransform MountPose(FRotator(0., Wheel.Yaw, 0.), SocketPose.GetTranslation());
+            const FName ComponentName(*FString::Printf(TEXT("%s_%s"), *WyStaticMeshPartName(Part.Mesh->GetName()), Wheel.WheelBone));
             USCS_Node* Node = SCS->CreateNode(UStaticMeshComponent::StaticClass(), ComponentName);
             UStaticMeshComponent* Visual = Node ? Cast<UStaticMeshComponent>(Node->ComponentTemplate) : nullptr;
             if (!Visual)
@@ -223,13 +213,13 @@ bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, 
                 Error = FString::Printf(TEXT("创建车轮可视组件 %s 失败。"), *ComponentName.ToString());
                 return false;
             }
-            Visual->SetStaticMesh(Part);
+            Visual->SetStaticMesh(Part.Mesh);
             Visual->SetMobility(EComponentMobility::Movable);
-            Visual->SetRelativeTransform(SocketOffset);
+            Visual->SetRelativeTransform(MountPose.GetRelativeTransform(SocketPose));
             Visual->SetCollisionProfileName(UCollisionProfile::NoCollision_ProfileName);
             Visual->SetGenerateOverlapEvents(false);
             Node->SetParent(Defaults.Mesh);
-            Node->AttachToName = FName(Wheel.Bone);
+            Node->AttachToName = SocketName;
             SCS->AddNode(Node);
         }
     }
@@ -254,10 +244,10 @@ bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, 
     Defaults.Mesh->Modify();
     Defaults.Mesh->SetSkeletalMesh(Mesh);
     Defaults.Mesh->SetAnimInstanceClass(Anim->GeneratedClass);
-    for (int32 I = 0; I < UE_ARRAY_COUNT(Wheels); ++I)
+    for (int32 I = 0; I < UE_ARRAY_COUNT(WyVehicleWheels); ++I)
     {
         Defaults.Wheel[I]->Modify();
-        Defaults.BoneName->SetPropertyValue_InContainer(Defaults.Wheel[I], FName(Wheels[I].Bone));
+        Defaults.BoneName->SetPropertyValue_InContainer(Defaults.Wheel[I], FName(WyVehicleWheels[I].WheelBone));
     }
     for (UObject* Options : Defaults.Options)
     {

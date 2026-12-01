@@ -1,4 +1,5 @@
 #include "BridgeAnimBlueprint.h"
+#include "BridgeWheelBindings.h"
 
 #include "Animation/AnimBlueprint.h"
 #include "Animation/AnimBlueprintGeneratedClass.h"
@@ -65,7 +66,29 @@ bool Connect(const UEdGraphSchema_K2* Schema, UEdGraphPin* From, UEdGraphPin* To
     return From && To && Schema->TryCreateConnection(From, To);
 }
 
-bool MakeWheelGraph(UAnimBlueprint* Blueprint, FString& Error)
+UAnimGraphNode_ModifyBone* AddWheelControl(UEdGraph* Graph, FName Bone, bool bTranslation, int32 Row)
+{
+    FGraphNodeCreator<UAnimGraphNode_ModifyBone> Creator(*Graph);
+    auto* Control = Creator.CreateNode(false);
+    Control->NodePosX = bTranslation ? -420 : -80;
+    Control->NodePosY = Row * 270;
+    Control->Node.BoneToModify.BoneName = Bone;
+    Control->Node.TranslationMode = bTranslation ? BMM_Additive : BMM_Ignore;
+    Control->Node.RotationMode = bTranslation ? BMM_Ignore : BMM_Additive;
+    Control->Node.TranslationSpace = Control->Node.RotationSpace = BCS_ComponentSpace;
+    Control->Node.ScaleMode = BMM_Ignore;
+    Creator.Finalize();
+    const FName InactiveChannel = bTranslation ? TEXT("Rotation") : TEXT("Translation");
+    for (int32 Index = 0; Index < Control->ShowPinForProperties.Num(); ++Index)
+    {
+        const FName Property = Control->ShowPinForProperties[Index].PropertyName;
+        if (Property == InactiveChannel || Property == TEXT("Scale"))
+            Control->SetPinVisibility(false, Index);
+    }
+    return Control;
+}
+
+bool MakeWheelGraph(UAnimBlueprint* Blueprint, const FReferenceSkeleton& Reference, FString& Error)
 {
     UEdGraph* Graph = nullptr;
     UAnimGraphNode_Root* Root = nullptr;
@@ -92,17 +115,15 @@ bool MakeWheelGraph(UAnimBlueprint* Blueprint, FString& Error)
     FGraphNodeCreator<UK2Node_VariableGet> AxlesCreator(*Graph);
     auto* Axles = AxlesCreator.CreateNode(false);
     Axles->VariableReference.SetSelfMember(TEXT("axles"));
-    Axles->NodePosX = -1100;
+    Axles->NodePosX = -1230;
     Axles->NodePosY = 490;
     AxlesCreator.Finalize();
 
-    // FGear uses index 0 for the front axle and 1 for the rear. Its wheel positions
-    // are suspension offsets in cm, so both channels are additive in component space.
-    const FName Bones[] = {TEXT("D_WheelFL"), TEXT("D_WheelFR"), TEXT("D_WheelBL"), TEXT("D_WheelBR")};
-    UAnimGraphNode_ModifyBone* Wheels[4] = {};
+    // FGear supplies suspension offsets in cm and wheel rotations in vehicle axes.
+    TArray<UAnimGraphNode_ModifyBone*> Controls;
     for (int32 Axle = 0; Axle < 2; ++Axle)
     {
-        auto* Get = AddNode<UK2Node_GetArrayItem>(Graph, -770, 195 + Axle * 560);
+        auto* Get = AddNode<UK2Node_GetArrayItem>(Graph, -860, 160 + Axle * 540);
         if (!Connect(Schema, Axles->FindPin(TEXT("axles"), EGPD_Output), Get->GetTargetArrayPin()))
         {
             Error = TEXT("无法连入 FGear 动画实例的 Axles 数组。");
@@ -115,43 +136,41 @@ bool MakeWheelGraph(UAnimBlueprint* Blueprint, FString& Error)
             UEdGraphPin* Wheel = SplitField(Schema, Get->GetResultPin(), Side == 0 ? TEXT("left") : TEXT("right"));
             UEdGraphPin* Position = SplitField(Schema, Wheel, TEXT("position"));
             UEdGraphPin* Rotation = SplitField(Schema, Wheel, TEXT("rotation"));
-            FGraphNodeCreator<UAnimGraphNode_ModifyBone> Creator(*Graph);
-            auto* Modify = Creator.CreateNode(false);
-            Modify->NodePosX = -330;
-            Modify->NodePosY = 280 * Index;
-            Modify->Node.BoneToModify.BoneName = Bones[Index];
-            Modify->Node.TranslationMode = Modify->Node.RotationMode = BMM_Additive;
-            Modify->Node.TranslationSpace = Modify->Node.RotationSpace = BCS_ComponentSpace;
-            Modify->Node.ScaleMode = BMM_Ignore;
-            Creator.Finalize();
-            const int32 ScalePin = Modify->ShowPinForProperties.IndexOfByPredicate(
-                [](const FOptionalPinFromProperty& P) { return P.PropertyName == TEXT("Scale"); });
-            if (ScalePin != INDEX_NONE)
-                Modify->SetPinVisibility(false, ScalePin);
-            if (!Connect(Schema, Position, Modify->FindPin(TEXT("Translation"), EGPD_Input)) ||
-                !Connect(Schema, Rotation, Modify->FindPin(TEXT("Rotation"), EGPD_Input)))
+            const auto& Binding = WyVehicleWheels[Index];
+            auto* Brake = AddWheelControl(Graph, Binding.BrakeBone, true, Index);
+            auto* WheelRotation = AddWheelControl(Graph, Binding.WheelBone, false, Index);
+            if (!Connect(Schema, Position, Brake->FindPin(TEXT("Translation"), EGPD_Input)) ||
+                !Connect(Schema, Rotation, WheelRotation->FindPin(TEXT("Rotation"), EGPD_Input)))
             {
-                Error = FString::Printf(TEXT("无法连接车轮骨骼 %s 的位置或旋转。"), *Bones[Index].ToString());
+                Error = FString::Printf(TEXT("无法连接刹车骨骼 %s 的位置或车轮骨骼 %s 的旋转。"),
+                                        Binding.BrakeBone, Binding.WheelBone);
                 return false;
             }
-            Wheels[Index] = Modify;
+            Controls.Add(Brake);
+            Controls.Add(WheelRotation);
         }
     }
 
-    auto* RefPose = AddNode<UAnimGraphNode_MeshRefPose>(Graph, -740, 1060);
-    UEdGraphPin* Pose = PoseOutput(RefPose);
-    for (int32 Index = 3; Index >= 0; --Index)
+    // UE reference skeleton indices put parents before their children. Apply a parent's
+    // control first so its children evaluate against the already-modified pose.
+    Controls.Sort([&Reference](const UAnimGraphNode_ModifyBone& A, const UAnimGraphNode_ModifyBone& B)
     {
-        if (!Connect(Schema, Pose, Wheels[Index]->FindPin(TEXT("ComponentPose"), EGPD_Input)))
+        return Reference.FindBoneIndex(A.Node.BoneToModify.BoneName) < Reference.FindBoneIndex(B.Node.BoneToModify.BoneName);
+    });
+    auto* RefPose = AddNode<UAnimGraphNode_MeshRefPose>(Graph, -860, -180);
+    UEdGraphPin* Pose = PoseOutput(RefPose);
+    for (auto* Control : Controls)
+    {
+        if (!Connect(Schema, Pose, Control->FindPin(TEXT("ComponentPose"), EGPD_Input)))
         {
-            Error = TEXT("无法串接轮骨骼的组件空间姿势。");
+            Error = TEXT("无法串接刹车与车轮骨骼的组件空间姿势。");
             return false;
         }
-        Pose = PoseOutput(Wheels[Index]);
+        Pose = PoseOutput(Control);
     }
-    auto* Local = AddNode<UAnimGraphNode_ComponentToLocalSpace>(Graph, 80, 155);
-    Root->NodePosX = 420;
-    Root->NodePosY = 390;
+    auto* Local = AddNode<UAnimGraphNode_ComponentToLocalSpace>(Graph, 310, 840);
+    Root->NodePosX = 630;
+    Root->NodePosY = 840;
     if (!Connect(Schema, Pose, Local->FindPin(TEXT("ComponentPose"), EGPD_Input)) ||
         !Connect(Schema, PoseOutput(Local), Root->FindPin(TEXT("Result"), EGPD_Input)))
     {
@@ -204,7 +223,7 @@ bool WyCreateAnimBlueprint(UObject* Outer, FName Name, USkeleton* Skeleton, USke
         Error = TEXT("UE 未能创建 FGear 动画蓝图。");
         return false;
     }
-    if (!MakeWheelGraph(OutBlueprint, Error))
+    if (!MakeWheelGraph(OutBlueprint, PreviewMesh->GetRefSkeleton(), Error))
         return false;
     FBlueprintEditorUtils::MarkBlueprintAsModified(OutBlueprint);
     FCompilerResultsLog Log;
