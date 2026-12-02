@@ -1,6 +1,7 @@
 #include "SVehicleTexturePanel.h"
 
 #include "AssetThumbnail.h"
+#include "BridgeAssets.h"
 #include "ContentBrowserItemPath.h"
 #include "ContentBrowserModule.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
@@ -193,7 +194,7 @@ void SWyVehicleTexturePanel::UpdateFromBrowser(bool bForceRefresh)
         return;
     }
     BrowserFolder = Folder;
-    const FString Root = Path.HasInternalPath() ? WyVehicleTextures::VehicleRootForFolder(Path.GetInternalPathString()) : FString();
+    const FString Root = Path.HasInternalPath() ? WyVehicleRootForFolder(Path.GetInternalPathString()) : FString();
     if (!bForceRefresh && VehicleRoot == Root)
     {
         return;

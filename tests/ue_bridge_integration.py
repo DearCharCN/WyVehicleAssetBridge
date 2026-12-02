@@ -128,6 +128,7 @@ def bridge_test_tick(delta):
                 response["anim_class"] = anim_class.get_path_name() if anim_class else None
                 response["attachments"] = {}
                 response["wheel_components"] = {}
+                response["wheel_socket_transforms"] = {}
                 for component in car.get_components_by_class(unreal.StaticMeshComponent):
                     asset = component.get_editor_property("static_mesh")
                     if asset and asset.get_outermost().get_path_name() in data.get("wheel_meshes", ()):
@@ -138,6 +139,13 @@ def bridge_test_tick(delta):
                         response["wheel_components"][component.get_name()] = [
                             asset.get_path_name() if asset else None, str(component.get_attach_socket_name()),
                             component.get_attach_parent() == body_mesh]
+                        local = component.get_relative_transform()
+                        position, rotation, scale = local.translation, local.rotation, local.scale3d
+                        absolute = [component.get_editor_property(flag) for flag in
+                                    ("absolute_location", "absolute_rotation", "absolute_scale")]
+                        response["wheel_socket_transforms"][component.get_name()] = [
+                            [position.x, position.y, position.z], [rotation.x, rotation.y, rotation.z, abs(rotation.w)],
+                            [scale.x, scale.y, scale.z], absolute]
             finally:
                 actors.destroy_actor(car)
         elif command == "ANIM_BONE_CHANNELS":
@@ -712,8 +720,10 @@ def check_blueprint_creation(session):
     bones = root["data"]["bones"]
     for side in ("FL", "FR", "BL", "BR"):
         brake = "D_Brake" + side
-        bones.extend([dict(base_bone, name=brake, parent="Body"),
-                      dict(base_bone, name="D_Wheel" + side, parent=brake)])
+        # A non-aligned socket must keep its authored orientation on either side.
+        tilt = math.sin(math.pi / 8) if side.endswith("L") else -math.sin(math.pi / 8)
+        bones.extend([dict(base_bone, name=brake, parent="Body", rotation=[0, 0, tilt, math.cos(math.pi / 8)]),
+                      dict(base_bone, name="D_Wheel" + side, parent=brake, rotation=[tilt, 0, 0, math.cos(math.pi / 8)])])
     items = [root, mesh("LOD0_Body"), *(mesh("LOD0_" + part, "staticMesh") for part in parts)]
 
     def write(values, target=vehicle):
@@ -769,6 +779,9 @@ def check_blueprint_creation(session):
             channels[wheel] = ["Rotation"]
             channels[brake] = ["Translation"]
         check(driving["wheel_components"] == attachments, f"Wheel components or sockets differ: {driving['wheel_components']}")
+        for component_name in attachments:
+            near(driving["wheel_socket_transforms"][component_name],
+                 [[0, 0, 0], [0, 0, 0, 1], [1, 1, 1], [False, False, False]], component_name)
         actual = session.command("ANIM_BONE_CHANNELS", anim_blueprint=abp)["bone_channels"]
         check(actual == channels, f"Wheel motion channels differ: {actual}")
         return driving

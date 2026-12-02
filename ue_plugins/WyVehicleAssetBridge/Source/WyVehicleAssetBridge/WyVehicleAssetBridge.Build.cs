@@ -11,7 +11,7 @@ public class WyVehicleAssetBridge : ModuleRules
             "Slate", "SlateCore", "InputCore", "ToolMenus", "ContentBrowser", "ContentBrowserData", "MaterialEditor",
             "SkeletalMeshDescription", "SkeletalMeshEditor", "PhysicsCore", "GeometryCore", "Chaos",
             "RenderCore", "RHI", "Networking", "Sockets",
-            "AnimGraph", "AnimGraphRuntime", "BlueprintGraph", "KismetCompiler"
+            "AnimGraph", "AnimGraphRuntime", "BlueprintGraph", "KismetCompiler", "Kismet"
         });
     }
 }

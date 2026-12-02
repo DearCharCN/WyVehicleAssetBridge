@@ -18,6 +18,7 @@ inline bool WyHullFaceNormal(const FVector& A, const FVector& B, const FVector& 
 // Must run on the editor game thread. Writes modify live assets and participate
 // in the editor undo transaction; packages are deliberately not saved here.
 TSharedPtr<FJsonObject> WyHandleAssets(const TSharedPtr<FJsonObject> &Request);
+FString WyVehicleRootForFolder(const FString& Folder);
 TSharedPtr<FJsonObject> WyBuildVehicleHulls(const TSharedPtr<FJsonObject> &Request);
 // Pure geometry in the caller's local centimetre frame. No editor objects or asset cache access.
 TSharedPtr<FJsonObject> WyCollapseHulls(const TSharedPtr<FJsonObject>& Request);

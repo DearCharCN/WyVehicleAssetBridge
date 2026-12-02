@@ -12,6 +12,7 @@
 #include "CompGeom/ConvexHull3.h"
 #include "Editor.h"
 #include "Editor/TransBuffer.h"
+#include "Engine/Blueprint.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/SkeletalMeshLODSettings.h"
 #include "Engine/StaticMesh.h"
@@ -2925,10 +2926,10 @@ JObject Write(const JObject &R, const FVehicle &V)
         if (ExistingSkeleton || ExistingMesh || Plans.ContainsByPredicate([](const FPlan &P) { return !P.New; }) ||
             FindAsset(V.Blueprint(false)) || FindAsset(V.Blueprint(true)))
             return Error(TEXT("车辆目录已有资产，请重新比对。"));
-        Hub = MeshPlan(V.StaticMesh(TEXT("Hub_0000")));
-        Tire = MeshPlan(V.StaticMesh(TEXT("Tire_0000")));
-        FrontBrake = MeshPlan(V.StaticMesh(TEXT("BrakeF")));
-        RearBrake = MeshPlan(V.StaticMesh(TEXT("BrakeR")));
+        Hub = MeshPlan(V.StaticMesh(WyWheelMeshPartName(EWyWheelPart::Hub, true)));
+        Tire = MeshPlan(V.StaticMesh(WyWheelMeshPartName(EWyWheelPart::Tire, true)));
+        FrontBrake = MeshPlan(V.StaticMesh(WyWheelMeshPartName(EWyWheelPart::Brake, true)));
+        RearBrake = MeshPlan(V.StaticMesh(WyWheelMeshPartName(EWyWheelPart::Brake, false)));
         if (!RearBrake)
             RearBrake = MeshPlan(V.StaticMesh(TEXT("BrakeB")));
         TArray<FString> Missing;
@@ -3089,6 +3090,74 @@ JObject Write(const JObject &R, const FVehicle &V)
     return Result;
 }
 } // namespace WyAssets
+
+FString WyVehicleRootForFolder(const FString& Folder)
+{
+    FString Path = Folder;
+    if (Path.StartsWith(TEXT("/All/Game/"), ESearchCase::CaseSensitive))
+        Path.RightChopInline(4);
+    Path.RemoveFromEnd(TEXT("/"));
+    if (!Path.StartsWith(TEXT("/Game/Vehicle/"), ESearchCase::CaseSensitive) || !FPackageName::IsValidLongPackageName(Path))
+        return {};
+    TArray<FString> Segments;
+    Path.ParseIntoArray(Segments, TEXT("/"), true);
+    if (Segments.Num() < 5)
+        return {};
+    const FString& VehicleName = Segments[3];
+    const FString& VariantFolder = Segments[4];
+    if (!VariantFolder.StartsWith(VehicleName + TEXT("_"), ESearchCase::CaseSensitive) || VariantFolder.Len() <= VehicleName.Len() + 1)
+        return {};
+    return FString(TEXT("/Game/Vehicle")) / Segments[2] / VehicleName / VariantFolder;
+}
+
+const TCHAR* WyWheelMeshPartName(EWyWheelPart Part, bool bFront)
+{
+    switch (Part)
+    {
+    case EWyWheelPart::Hub: return TEXT("Hub_0000");
+    case EWyWheelPart::Tire: return TEXT("Tire_0000");
+    case EWyWheelPart::Brake: return bFront ? TEXT("BrakeF") : TEXT("BrakeR");
+    }
+    return nullptr;
+}
+
+UStaticMesh* WyFindWheelPartAsset(const UBlueprint* Blueprint, const USkeletalMesh* BodyMesh,
+                                  EWyWheelPart Part, int32 WheelIndex, FText& Reason)
+{
+    if (!Blueprint || WheelIndex < 0 || WheelIndex >= UE_ARRAY_COUNT(WyVehicleWheels))
+        return nullptr;
+    const bool bFront = WyVehicleWheels[WheelIndex].bFront;
+    const TCHAR* PartName = WyWheelMeshPartName(Part, bFront);
+    if (!PartName)
+        return nullptr;
+    const auto VehicleFolder = [](const UObject* Object)
+    {
+        return WyVehicleRootForFolder(FPackageName::GetLongPackagePath(Object->GetOutermost()->GetName()));
+    };
+    WyAssets::FVehicle Vehicle;
+    Vehicle.Base = VehicleFolder(Blueprint);
+    if (Vehicle.Base.IsEmpty() && BodyMesh)
+        Vehicle.Base = VehicleFolder(BodyMesh);
+    if (Vehicle.Base.IsEmpty())
+    {
+        Reason = LOCTEXT("NoWheelVehicleFolder", "无法从当前蓝图或车身骨骼网格确定车辆变体目录。");
+        return nullptr;
+    }
+    auto Match = WyAssets::MatchStaticMesh(Vehicle, PartName, false);
+    const bool bRearBrake = Part == EWyWheelPart::Brake && !bFront;
+    if (bRearBrake && !Match.Mesh && !Match.ConflictLods && !Match.bCompiling)
+    {
+        PartName = TEXT("BrakeB");
+        Match = WyAssets::MatchStaticMesh(Vehicle, PartName, false);
+    }
+    if (Match.ConflictLods || Match.bCompiling)
+        Reason = FText::FromString(WyAssets::StaticMeshConflict(PartName));
+    else if (!Match.Mesh)
+        Reason = FText::Format(LOCTEXT("WheelMeshMissing", "{0} 中缺少静态网格 {1}。"),
+            FText::FromString(Vehicle.Base / TEXT("StaticMesh")),
+            FText::FromString(bRearBrake ? TEXT("SM_BrakeR 或 SM_BrakeB") : FString(TEXT("SM_")) + PartName));
+    return Match.Mesh;
+}
 
 TSharedPtr<FJsonObject> WyCollapseHulls(const TSharedPtr<FJsonObject>& Request)
 {

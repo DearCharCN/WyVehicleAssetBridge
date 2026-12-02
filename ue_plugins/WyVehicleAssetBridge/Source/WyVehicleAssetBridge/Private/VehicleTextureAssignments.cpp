@@ -2,6 +2,7 @@
 
 #include "AssetRegistry/ARFilter.h"
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "BridgeAssets.h"
 #include "BridgeMaterials.h"
 #include "Engine/Texture2D.h"
 #include "MaterialEditingLibrary.h"
@@ -44,29 +45,10 @@ bool UsesTexture(UMaterialInstanceConstant* Instance, FName Parameter, const UTe
 }
 }
 
-FString WyVehicleTextures::VehicleRootForFolder(const FString& Folder)
-{
-    FString Path = Folder;
-    if (Path.StartsWith(TEXT("/All/Game/"), ESearchCase::CaseSensitive))
-        Path.RightChopInline(4);
-    Path.RemoveFromEnd(TEXT("/"));
-    if (!Path.StartsWith(TEXT("/Game/Vehicle/"), ESearchCase::CaseSensitive) || !FPackageName::IsValidLongPackageName(Path))
-        return {};
-    TArray<FString> Segments;
-    Path.ParseIntoArray(Segments, TEXT("/"), true);
-    if (Segments.Num() < 5)
-        return {};
-    const FString& VehicleName = Segments[3];
-    const FString& VariantFolder = Segments[4];
-    if (!VariantFolder.StartsWith(VehicleName + TEXT("_"), ESearchCase::CaseSensitive) || VariantFolder.Len() <= VehicleName.Len() + 1)
-        return {};
-    return FString(TEXT("/Game/Vehicle")) / Segments[2] / VehicleName / VariantFolder;
-}
-
 void WyVehicleTextures::Scan(const FString& VehicleRoot, TArray<TSharedPtr<FWyVehicleTextureRow>>& OutRows)
 {
     OutRows.Reset();
-    if (VehicleRoot.IsEmpty() || VehicleRootForFolder(VehicleRoot) != VehicleRoot)
+    if (VehicleRoot.IsEmpty() || WyVehicleRootForFolder(VehicleRoot) != VehicleRoot)
         return;
 
     FScopedSlowTask Progress(2.f, NSLOCTEXT("WyVehicleTextures", "Scan", "匹配材质贴图"));
@@ -109,7 +91,7 @@ void WyVehicleTextures::Scan(const FString& VehicleRoot, TArray<TSharedPtr<FWyVe
 
 FText WyVehicleTextures::Apply(const FString& VehicleRoot, const TArray<TSharedPtr<FWyVehicleTextureRow>>& Rows)
 {
-    if (VehicleRoot.IsEmpty() || VehicleRootForFolder(VehicleRoot) != VehicleRoot)
+    if (VehicleRoot.IsEmpty() || WyVehicleRootForFolder(VehicleRoot) != VehicleRoot)
         return NSLOCTEXT("WyVehicleTextures", "InvalidRoot", "当前目录不属于具体车辆。");
 
     const FString Folder = VehicleRoot / TEXT("MaterialInstance");

@@ -13,7 +13,6 @@ struct FWyVehicleTextureRow
 
 namespace WyVehicleTextures
 {
-FString VehicleRootForFolder(const FString& Folder);
 void Scan(const FString& VehicleRoot, TArray<TSharedPtr<FWyVehicleTextureRow>>& OutRows);
 FText Apply(const FString& VehicleRoot, const TArray<TSharedPtr<FWyVehicleTextureRow>>& Rows);
 }

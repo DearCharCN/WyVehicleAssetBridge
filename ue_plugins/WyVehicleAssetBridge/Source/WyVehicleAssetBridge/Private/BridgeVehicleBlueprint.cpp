@@ -13,14 +13,17 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "GameFramework/Pawn.h"
+#include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "MeshDescription.h"
+#include "ScopedTransaction.h"
 #include "UObject/Package.h"
 #include "UObject/UnrealType.h"
 
 namespace
 {
 constexpr const TCHAR* WheelOptions[] = {TEXT("Front Wheel Options"), TEXT("Rear Wheel Options")};
+constexpr const TCHAR* VehicleParentPath = TEXT("/Script/UnrealSharp.WYAutomobileCS_C");
 
 // FGear and the managed vehicle class belong to the destination project. Resolving the
 // native defaults by reflection also lets the bridge editor module load in an empty project.
@@ -103,6 +106,132 @@ struct FVehicleDefaults
     }
 };
 
+FName AttachmentBone(EWyWheelPart Part, const FWyWheelBinding& Wheel)
+{
+    return Part == EWyWheelPart::Brake ? Wheel.BrakeBone : Wheel.WheelBone;
+}
+
+FName WheelComponentName(const FString& PartName, const FWyWheelBinding& Wheel)
+{
+    return FName(*FString::Printf(TEXT("%s_%s"), *PartName, Wheel.WheelBone));
+}
+
+bool AddWheelComponent(USimpleConstructionScript* SCS, USkeletalMeshComponent* Body, UStaticMesh* Mesh,
+                       EWyWheelPart Part, const FWyWheelBinding& Wheel, FString& Error)
+{
+    const FName Name = WheelComponentName(WyStaticMeshPartName(Mesh->GetName()), Wheel);
+    USCS_Node* Node = SCS->CreateNode(UStaticMeshComponent::StaticClass(), Name);
+    UStaticMeshComponent* Visual = Node ? Cast<UStaticMeshComponent>(Node->ComponentTemplate) : nullptr;
+    if (!Visual)
+    {
+        Error = FString::Printf(TEXT("创建车轮可视组件 %s 失败。"), *Name.ToString());
+        return false;
+    }
+    Visual->SetStaticMesh(Mesh);
+    Visual->SetMobility(EComponentMobility::Movable);
+    Visual->SetRelativeTransform(FTransform::Identity);
+    Visual->SetCollisionProfileName(UCollisionProfile::NoCollision_ProfileName);
+    Visual->SetGenerateOverlapEvents(false);
+    Node->SetParent(Body);
+    Node->AttachToName = AttachmentBone(Part, Wheel);
+    SCS->AddNode(Node);
+    return true;
+}
+
+TOptional<EWyWheelPart> WheelPartFromMesh(const UStaticMesh* Mesh)
+{
+    if (!Mesh)
+        return {};
+    const FString Name = WyStaticMeshPartName(Mesh->GetName());
+    if (Name.Equals(TEXT("BrakeF"), ESearchCase::IgnoreCase) || Name.Equals(TEXT("BrakeR"), ESearchCase::IgnoreCase) ||
+        Name.Equals(TEXT("BrakeB"), ESearchCase::IgnoreCase))
+        return EWyWheelPart::Brake;
+    const bool bHub = Name.Len() == 8 && Name.StartsWith(TEXT("Hub_"));
+    const bool bTire = Name.Len() == 9 && Name.StartsWith(TEXT("Tire_"));
+    if (!bHub && !bTire)
+        return {};
+    for (int32 I = Name.Len() - 4; I < Name.Len(); ++I)
+        if (!FChar::IsDigit(Name[I]))
+            return {};
+    return bHub ? EWyWheelPart::Hub : EWyWheelPart::Tire;
+}
+
+bool OccupiesWheelSlot(const UStaticMeshComponent* Visual, FName Name, FName Socket, EWyWheelPart Part, const FWyWheelBinding& Wheel)
+{
+    if (!Socket.IsNone() && Socket != AttachmentBone(Part, Wheel))
+        return false;
+    if (const auto MeshPart = WheelPartFromMesh(Visual->GetStaticMesh()))
+    {
+        if (MeshPart.GetValue() != Part)
+            return false;
+        if (!Socket.IsNone())
+            return true;
+    }
+    // The standard variable name still identifies an unassigned or custom mesh.
+    const TCHAR* StandardName = WyWheelMeshPartName(Part, Wheel.bFront);
+    const bool bRearBrake = Part == EWyWheelPart::Brake && !Wheel.bFront;
+    return Name == WheelComponentName(StandardName, Wheel) || (bRearBrake && Name == WheelComponentName(TEXT("BrakeB"), Wheel));
+}
+
+bool HasWheelComponent(UBlueprintGeneratedClass* Class, const APawn* CDO, const USkeletalMeshComponent* Body,
+                       EWyWheelPart Part, const FWyWheelBinding& Wheel)
+{
+    for (UActorComponent* Component : CDO->GetComponents())
+        if (const auto* Visual = Cast<UStaticMeshComponent>(Component))
+            if (Visual->GetAttachParent() == Body && OccupiesWheelSlot(Visual, Visual->GetFName(), Visual->GetAttachSocketName(), Part, Wheel))
+                return true;
+
+    TArray<UBlueprintGeneratedClass*> Hierarchy;
+    UBlueprint::GetBlueprintHierarchyFromClass(Class, Hierarchy);
+    for (UBlueprintGeneratedClass* Level : Hierarchy)
+    {
+        if (!Level->SimpleConstructionScript)
+            continue;
+        // An SCS node attached to a native component is a root in that SCS.
+        // UE attaches it to the actor root when no explicit parent resolves.
+        for (USCS_Node* Node : Level->SimpleConstructionScript->GetRootNodes())
+        {
+            const auto* Visual = Node ? Cast<UStaticMeshComponent>(Node->GetActualComponentTemplate(Class)) : nullptr;
+            if (!Visual)
+                continue;
+            const USceneComponent* Parent = Node->GetParentComponentTemplate(Class);
+            if ((Parent ? Parent : CDO->GetRootComponent()) == Body &&
+                OccupiesWheelSlot(Visual, Node->GetVariableName(), Node->AttachToName, Part, Wheel))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool ResolveWheelComponent(UBlueprint* Blueprint, EWyWheelPart Part, int32 WheelIndex,
+                           USkeletalMeshComponent*& Body, UStaticMesh*& Mesh, FText& Reason)
+{
+    auto* Class = Blueprint ? Cast<UBlueprintGeneratedClass>(Blueprint->GeneratedClass) : nullptr;
+    if (!Class || !WyIsVehicleBlueprint(Blueprint) ||
+        !Blueprint->SimpleConstructionScript || WheelIndex < 0 || WheelIndex >= UE_ARRAY_COUNT(WyVehicleWheels))
+    {
+        Reason = INVTEXT("请选择可编辑的望月车辆蓝图和有效轮位。");
+        return false;
+    }
+    auto* CDO = Class->GetDefaultObject<APawn>();
+    Body = CDO ? Cast<USkeletalMeshComponent>(CDO->GetDefaultSubobjectByName(TEXT("Mesh Component"))) : nullptr;
+    const FWyWheelBinding& Wheel = WyVehicleWheels[WheelIndex];
+    if (Body && HasWheelComponent(Class, CDO, Body, Part, Wheel))
+    {
+        Reason = INVTEXT("该轮位已有此组件。");
+        return false;
+    }
+    const USkeletalMesh* BodyMesh = Body ? Body->GetSkeletalMeshAsset() : nullptr;
+    const FName Bone = AttachmentBone(Part, Wheel);
+    if (!BodyMesh || BodyMesh->GetRefSkeleton().FindBoneIndex(Bone) == INDEX_NONE)
+    {
+        Reason = FText::Format(INVTEXT("车身骨骼网格缺少挂点 {0}。"), FText::FromName(Bone));
+        return false;
+    }
+    Mesh = WyFindWheelPartAsset(Blueprint, BodyMesh, Part, WheelIndex, Reason);
+    return Mesh != nullptr;
+}
+
 bool MeasureTire(UStaticMesh* Tire, float& RadiusMeters, float& WidthMeters, FString& Error)
 {
     const FMeshDescription* Source = Tire ? Tire->GetMeshDescription(0) : nullptr;
@@ -135,9 +264,41 @@ bool MeasureTire(UStaticMesh* Tire, float& RadiusMeters, float& WidthMeters, FSt
 }
 } // namespace
 
+bool WyIsVehicleBlueprint(const UBlueprint* Blueprint)
+{
+    UClass* Parent = FindObject<UClass>(nullptr, VehicleParentPath);
+    return Blueprint && Blueprint->ParentClass && Parent && Blueprint->ParentClass->IsChildOf(Parent);
+}
+
+bool WyCanAddWheelPart(UBlueprint* Blueprint, EWyWheelPart Part, int32 WheelIndex, FText& Reason)
+{
+    USkeletalMeshComponent* Body = nullptr;
+    UStaticMesh* Mesh = nullptr;
+    return ResolveWheelComponent(Blueprint, Part, WheelIndex, Body, Mesh, Reason);
+}
+
+bool WyAddWheelPart(UBlueprint* Blueprint, EWyWheelPart Part, int32 WheelIndex, FText& Reason)
+{
+    USkeletalMeshComponent* Body = nullptr;
+    UStaticMesh* Mesh = nullptr;
+    if (!ResolveWheelComponent(Blueprint, Part, WheelIndex, Body, Mesh, Reason))
+        return false;
+    FScopedTransaction Transaction(INVTEXT("创建载具车轮组件"));
+    Blueprint->Modify();
+    FString Error;
+    if (!AddWheelComponent(Blueprint->SimpleConstructionScript, Body, Mesh, Part, WyVehicleWheels[WheelIndex], Error))
+    {
+        Transaction.Cancel();
+        Reason = FText::FromString(Error);
+        return false;
+    }
+    FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+    return true;
+}
+
 UClass* WyResolveVehicleParent(FString& Error)
 {
-    UClass* Parent = FindObject<UClass>(nullptr, TEXT("/Script/UnrealSharp.WYAutomobileCS_C"));
+    UClass* Parent = FindObject<UClass>(nullptr, VehicleParentPath);
     UClass* FGearVehicle = FindObject<UClass>(nullptr, TEXT("/Script/FGearPlugin.FGearVehicle"));
     if (!Parent || !FGearVehicle || !Parent->IsChildOf(FGearVehicle) || !FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent))
     {
@@ -195,35 +356,11 @@ bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, 
     }
     for (const FWyWheelBinding& Wheel : WyVehicleWheels)
     {
-        struct FVisualAttachment { UStaticMesh* Mesh; const TCHAR* Bone; };
-        const FVisualAttachment Parts[] = {
-            {Hub, Wheel.WheelBone}, {Tire, Wheel.WheelBone}, {Wheel.bFront ? FrontBrake : RearBrake, Wheel.BrakeBone}
-        };
-        for (const FVisualAttachment& Part : Parts)
-        {
-            if (!Part.Mesh)
-                continue;
-            const FName SocketName(Part.Bone);
-            const FTransform SocketPose = Skeleton.GetBoneAbsoluteTransform(Skeleton.FindBoneIndex(SocketName));
-            // Each part starts at its own socket, oriented for the left or right side of the vehicle.
-            const FTransform MountPose(FRotator(0., Wheel.Yaw, 0.), SocketPose.GetTranslation());
-            const FName ComponentName(*FString::Printf(TEXT("%s_%s"), *WyStaticMeshPartName(Part.Mesh->GetName()), Wheel.WheelBone));
-            USCS_Node* Node = SCS->CreateNode(UStaticMeshComponent::StaticClass(), ComponentName);
-            UStaticMeshComponent* Visual = Node ? Cast<UStaticMeshComponent>(Node->ComponentTemplate) : nullptr;
-            if (!Visual)
-            {
-                Error = FString::Printf(TEXT("创建车轮可视组件 %s 失败。"), *ComponentName.ToString());
-                return false;
-            }
-            Visual->SetStaticMesh(Part.Mesh);
-            Visual->SetMobility(EComponentMobility::Movable);
-            Visual->SetRelativeTransform(MountPose.GetRelativeTransform(SocketPose));
-            Visual->SetCollisionProfileName(UCollisionProfile::NoCollision_ProfileName);
-            Visual->SetGenerateOverlapEvents(false);
-            Node->SetParent(Defaults.Mesh);
-            Node->AttachToName = SocketName;
-            SCS->AddNode(Node);
-        }
+        UStaticMesh* Brake = Wheel.bFront ? FrontBrake : RearBrake;
+        if (!AddWheelComponent(SCS, Defaults.Mesh, Hub, EWyWheelPart::Hub, Wheel, Error) ||
+            !AddWheelComponent(SCS, Defaults.Mesh, Tire, EWyWheelPart::Tire, Wheel, Error) ||
+            (Brake && !AddWheelComponent(SCS, Defaults.Mesh, Brake, EWyWheelPart::Brake, Wheel, Error)))
+            return false;
     }
 
     FKismetEditorUtilities::CompileBlueprint(OutBlueprint, EBlueprintCompileOptions::SkipSave | EBlueprintCompileOptions::SkipGarbageCollection);

@@ -19,6 +19,7 @@
 #include "BridgeAssets.h"
 #include "BridgeItemCache.h"
 #include "BridgeConnectionStatus.h"
+#include "BridgeWheelToolbar.h"
 #include "BridgeTaskQueue.h"
 #include "SVehicleTexturePanel.h"
 #include "Framework/Application/SlateApplication.h"
@@ -752,6 +753,7 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
     {
         FToolMenuOwnerScoped Owner(this);
         ConnectionStatus.Register();
+        WyRegisterWheelToolbar();
         UToolMenu* ToolsMenu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Tools");
         ToolsMenu->FindOrAddSection("WyVehicleTools").AddMenuEntry(
             "WyVehicleAssetBridge.OpenVehicleTools", VehicleToolsTitle(),
@@ -869,6 +871,7 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
         {
             UToolMenus::UnRegisterStartupCallback(this);
             UToolMenus::UnregisterOwner(this);
+            WyUnregisterWheelMenu();
             if (const TSharedPtr<SWindow> Window = ToolsWindow.Pin(); Window && FSlateApplication::IsInitialized())
                 FSlateApplication::Get().DestroyWindowImmediately(Window.ToSharedRef());
         }
