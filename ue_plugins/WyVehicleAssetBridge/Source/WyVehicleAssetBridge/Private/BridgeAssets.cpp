@@ -2936,8 +2936,6 @@ JObject Write(const JObject &R, const FVehicle &V)
         if (!BodyMesh) Missing.Add(TEXT("车身骨骼网格体"));
         if (!Hub) Missing.Add(TEXT("LOD0_Hub_0000"));
         if (!Tire) Missing.Add(TEXT("LOD0_Tire_0000"));
-        if (!FrontBrake) Missing.Add(TEXT("LOD0_BrakeF"));
-        if (!RearBrake) Missing.Add(TEXT("LOD0_BrakeR（或 BrakeB）"));
         for (const FWyWheelBinding &Wheel : WyVehicleWheels)
             for (const TCHAR *Bone : {Wheel.WheelBone, Wheel.BrakeBone})
                 if (Ref.FindBoneIndex(Bone) == INDEX_NONE)
@@ -3050,7 +3048,8 @@ JObject Write(const JObject &R, const FVehicle &V)
             Progress.EnterProgressFrame(1.f, LOCTEXT("CreateVehicleBlueprint", "创建并编译车辆蓝图"));
             Ok = WyCreateVehicleBlueprint(CreatePackage(*ActorPath), FName(*FPackageName::GetLongPackageAssetName(ActorPath)),
                 VehicleParent, Mesh, Animation, CastChecked<UStaticMesh>(Hub->Object), CastChecked<UStaticMesh>(Tire->Object),
-                CastChecked<UStaticMesh>(FrontBrake->Object), CastChecked<UStaticMesh>(RearBrake->Object), Actor, Why);
+                FrontBrake ? CastChecked<UStaticMesh>(FrontBrake->Object) : nullptr,
+                RearBrake ? CastChecked<UStaticMesh>(RearBrake->Object) : nullptr, Actor, Why);
         }
         if (Animation) Created.Add(Animation);
         if (Actor) Created.Add(Actor);

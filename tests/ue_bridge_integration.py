@@ -32,6 +32,7 @@ MAX_FRAME = 256 * 1024 * 1024
 SESSION_SCRIPT = r'''
 import json
 import pathlib
+import re
 import struct
 import traceback
 import unreal
@@ -126,13 +127,35 @@ def bridge_test_tick(delta):
                 anim_class = body_mesh.get_editor_property("anim_class")
                 response["anim_class"] = anim_class.get_path_name() if anim_class else None
                 response["attachments"] = {}
+                response["wheel_components"] = {}
                 for component in car.get_components_by_class(unreal.StaticMeshComponent):
                     asset = component.get_editor_property("static_mesh")
-                    if asset and asset.get_outermost().get_path_name() in data["wheel_meshes"]:
+                    if asset and asset.get_outermost().get_path_name() in data.get("wheel_meshes", ()):
                         response["attachments"][component.get_name()] = [
                             asset.get_name(), str(component.get_attach_socket_name()), component.get_attach_parent() == body_mesh]
+                    if component.get_name().startswith(("Hub_0000_D_Wheel", "Tire_0000_D_Wheel", "BrakeF_D_Wheel",
+                                                        "BrakeR_D_Wheel", "BrakeB_D_Wheel")):
+                        response["wheel_components"][component.get_name()] = [
+                            asset.get_path_name() if asset else None, str(component.get_attach_socket_name()),
+                            component.get_attach_parent() == body_mesh]
             finally:
                 actors.destroy_actor(car)
+        elif command == "ANIM_BONE_CHANNELS":
+            anim = unreal.load_asset(data["anim_blueprint"])
+            graph = unreal.BlueprintEditorLibrary.find_graph(anim, "AnimGraph")
+            assert anim.generated_class() and graph
+            graph_path = directory / "Saved" / (anim.get_name() + ".t3d")
+            task = unreal.AssetExportTask()
+            for key, value in dict(object=graph, filename=str(graph_path), exporter=unreal.ObjectExporterT3D(),
+                                   automated=True, prompt=False, replace_identical=True).items():
+                task.set_editor_property(key, value)
+            assert unreal.Exporter.run_asset_export_task(task), task.errors
+            raw = graph_path.read_bytes()
+            description = raw.decode("utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
+            controls = {}
+            for bone, settings in re.findall(r'^\s*Node=\(BoneToModify=\(BoneName="([^"]+)"\)(.*)$', description, re.MULTILINE):
+                controls.setdefault(bone, []).extend(re.findall(r'(Translation|Rotation)Mode=BMM_Additive', settings))
+            response["bone_channels"] = {bone: sorted(channels) for bone, channels in controls.items()}
         elif command == "SET_PHYSICS_BINDINGS":
             mesh = unreal.load_asset(data["mesh"])
             physics = unreal.load_asset(data["physics"])
@@ -693,14 +716,14 @@ def check_blueprint_creation(session):
                       dict(base_bone, name="D_Wheel" + side, parent=brake)])
     items = [root, mesh("LOD0_Body"), *(mesh("LOD0_" + part, "staticMesh") for part in parts)]
 
-    def write(values):
-        return session.call({"op": "write", "vehicle": vehicle, "items": values,
+    def write(values, target=vehicle):
+        return session.call({"op": "write", "vehicle": target, "items": values,
                              "expected": {v["id"]: "" for v in values}, "createVehicleBlueprints": True}, success=False)
 
     def classes():
         return session.command("INSPECT", paths=paths)["classes"]
 
-    with session.case("Base and variant blueprint names; missing wheel bone and rear brake create no assets"):
+    with session.case("Base and variant blueprint names; a missing wheel bone still prevents first creation"):
         for variant, suffix in [("Track", "_Track"), ("Base", "")]:
             manifest = session.call({"op": "read", "vehicle": dict(vehicle, variant=variant)})
             folder = f"Content/Vehicle/SportsCar/{name}/{name}_{variant}"
@@ -709,22 +732,72 @@ def check_blueprint_creation(session):
         missing = copy.deepcopy(items[:-1])
         missing[0]["data"]["bones"].pop()
         answer = write(missing)
-        check(not answer["ok"] and all(key in answer["error"] for key in ("D_WheelBR", "BrakeR")), str(answer))
+        check(not answer["ok"] and "D_WheelBR" in answer["error"] and "BrakeR" not in answer["error"], str(answer))
         check(not any(classes().values()) and not list(content.rglob("*.uasset")), "Preflight left assets")
 
-    with session.case("Missing caliper bones are reported before any vehicle assets are created"):
-        for side in ("FL", "FR", "BL", "BR"):
-            missing = copy.deepcopy(items)
-            brake = "D_Brake" + side
-            rig = missing[0]["data"]["bones"]
-            rig[:] = [bone for bone in rig if bone["name"] != brake]
-            next(bone for bone in rig if bone["name"] == "D_Wheel" + side)["parent"] = "Body"
-            answer = write(missing)
-            check(not answer["ok"] and brake in answer["error"], str(answer))
-        check(not any(classes().values()) and not list(content.rglob("*.uasset")), "Brake preflight left assets")
+    sides = ("FL", "FR", "BL", "BR")
+    for include_calipers in (False, True):
+        with session.case(f"Each brake bone is required with {'both' if include_calipers else 'no'} caliper meshes"):
+            for side in sides:
+                missing = copy.deepcopy(items if include_calipers else items[:4])
+                brake = "D_Brake" + side
+                rig = missing[0]["data"]["bones"]
+                rig[:] = [bone for bone in rig if bone["name"] != brake]
+                next(bone for bone in rig if bone["name"] == "D_Wheel" + side)["parent"] = "Body"
+                answer = write(missing)
+                check(not answer["ok"] and brake in answer["error"], str(answer))
+            check(not any(classes().values()) and not list(content.rglob("*.uasset")), "Brake preflight left assets")
 
     parent_path = "/Script/UnrealSharp.WYAutomobileCS_C"
-    if not session.command("INSPECT", paths=[parent_path])["classes"][parent_path]:
+    has_parent = bool(session.command("INSPECT", paths=[parent_path])["classes"][parent_path])
+    def check_wheel_assembly(folder, suffix, front, rear):
+        bp = f"{folder}/Blueprint/BP_{name}_{suffix}"
+        abp = f"{folder}/AnimBlueprint/ABP_{name}_{suffix}"
+        driving = session.command("VEHICLE_DRIVING_DEFAULTS", blueprint=bp)
+        check(driving["anim_class"] == f"{abp}.ABP_{name}_{suffix}_C", str(driving))
+        attachments = {}
+        channels = {}
+        for side in sides:
+            wheel = "D_Wheel" + side
+            brake = "D_Brake" + side
+            axle_part = front if side.startswith("F") else rear
+            visuals = [("Hub_0000", wheel), ("Tire_0000", wheel)]
+            if axle_part:
+                visuals.append((axle_part, brake))
+            for part, socket_name in visuals:
+                attachments[f"{part}_{wheel}"] = [f"{folder}/StaticMesh/SM_{part}.SM_{part}", socket_name, True]
+            channels[wheel] = ["Rotation"]
+            channels[brake] = ["Translation"]
+        check(driving["wheel_components"] == attachments, f"Wheel components or sockets differ: {driving['wheel_components']}")
+        actual = session.command("ANIM_BONE_CHANNELS", anim_blueprint=abp)["bone_channels"]
+        check(actual == channels, f"Wheel motion channels differ: {actual}")
+        return driving
+
+    for variant, front, rear in (
+        ("NoCalipers", None, None),
+        ("FrontOnly", "BrakeF", None),
+        ("RearOnly", None, "BrakeR"),
+        ("LegacyRear", None, "BrakeB"),
+    ):
+        expectation = "BP attachments and ABP motion" if has_parent else "passes mesh/bone preflight"
+        with session.case(f"Optional calipers {variant}: {expectation}"):
+            values = items[:4] + [mesh("LOD0_" + part, "staticMesh") for part in (front, rear) if part]
+            target = dict(vehicle, variant=variant)
+            folder = f"/Game/Vehicle/SportsCar/{name}/{name}_{variant}"
+            answer = write(values, target)
+            if has_parent:
+                check(answer["ok"], str(answer))
+                check_wheel_assembly(folder, variant, front, rear)
+                queried = [f"{folder}/StaticMesh/SM_{p}.SM_{p}" for p in ("BrakeF", "BrakeR", "BrakeB")]
+                actual = session.command("INSPECT", paths=queried)["classes"]
+                check([actual[p] for p in queried] == ["StaticMesh" if p in (front, rear) else None
+                                                        for p in ("BrakeF", "BrakeR", "BrakeB")], str(actual))
+            else:
+                check(not answer["ok"] and "WYAutomobileCS" in answer["error"], str(answer))
+                check(not session.read(target), "Dependency failure left partial vehicle assets")
+            check(not list(content.rglob("*.uasset")), "First creation saved a vehicle asset")
+
+    if not has_parent:
         with session.case("Missing WangYue parent rejects complete first creation without assets"):
             answer = write(items)
             check(not answer["ok"] and "WYAutomobileCS" in answer["error"], str(answer))
@@ -749,20 +822,13 @@ def check_blueprint_creation(session):
         check(not any(classes().values()), "One undo did not remove the complete vehicle")
         session.command("REDO")
         check(classes() == present, "One redo did not restore the complete vehicle")
-        driving = session.command("VEHICLE_DRIVING_DEFAULTS", blueprint=packages[0], wheel_meshes=packages[4:])
+        driving = check_wheel_assembly(base, vehicle["variant"], "BrakeF", "BrakeR")
         check(driving["default_ai_disabled"] and driving["ai_disabled"] and driving["orbit_cameras"] == 1 and
               driving["axles"]["Front Axle"] == [60.0, True] and driving["axles"]["Rear Axle"][1],
               f"Unexpected generated vehicle driving defaults: {driving}")
-        check(driving["anim_class"] == paths[1] + "_C", f"Wrong mesh animation class: {driving['anim_class']}")
         expected_wheels = {"Front Wheel Left": "D_WheelFL", "Front Wheel Right": "D_WheelFR",
                            "Rear Wheel Left": "D_WheelBL", "Rear Wheel Right": "D_WheelBR"}
         check(driving["wheel_bones"] == expected_wheels, f"Wrong FGear wheel bones: {driving['wheel_bones']}")
-        expected_attachments = {}
-        for side, brake_part in (("FL", "BrakeF"), ("FR", "BrakeF"), ("BL", "BrakeR"), ("BR", "BrakeR")):
-            wheel_bone = "D_Wheel" + side
-            for part, socket_name in (("Hub_0000", wheel_bone), ("Tire_0000", wheel_bone), (brake_part, "D_Brake" + side)):
-                expected_attachments[f"{part}_{wheel_bone}"] = ["SM_" + part, socket_name, True]
-        check(driving["attachments"] == expected_attachments, f"Wrong visual mesh attachments: {driving['attachments']}")
         check(not list(content.rglob("*.uasset")), "First creation or redo saved the vehicle")
 
 

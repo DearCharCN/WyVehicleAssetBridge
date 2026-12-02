@@ -153,10 +153,10 @@ bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, 
                               UStaticMesh* RearBrake, UBlueprint*& OutBlueprint, FString& Error)
 {
     OutBlueprint = nullptr;
-    if (!Outer || !ParentClass || !Mesh || !Hub || !Tire || !FrontBrake || !RearBrake ||
+    if (!Outer || !ParentClass || !Mesh || !Hub || !Tire ||
         !Anim || !Anim->GeneratedClass || !Mesh->GetSkeleton() || Anim->TargetSkeleton != Mesh->GetSkeleton())
     {
-        Error = TEXT("车辆蓝图需要已生成的车身、轮毂、胎皮、前后刹车和使用同一骨骼的动画蓝图。");
+        Error = TEXT("车辆蓝图需要已生成的车身、轮毂、胎皮和使用同一骨骼的动画蓝图。");
         return false;
     }
     const FReferenceSkeleton& Skeleton = Mesh->GetRefSkeleton();
@@ -201,6 +201,8 @@ bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, 
         };
         for (const FVisualAttachment& Part : Parts)
         {
+            if (!Part.Mesh)
+                continue;
             const FName SocketName(Part.Bone);
             const FTransform SocketPose = Skeleton.GetBoneAbsoluteTransform(Skeleton.FindBoneIndex(SocketName));
             // Each part starts at its own socket, oriented for the left or right side of the vehicle.
