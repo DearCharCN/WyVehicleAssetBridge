@@ -78,13 +78,15 @@ try {
         Assert-TestTrue (!(Test-Path -LiteralPath $fixture.DeployUE)) '-BuildOnly deployed UE.'
         Assert-TestTrue (!(Test-Path -LiteralPath $fixture.DeployMax)) '-BuildOnly deployed Max.'
     }
-    Test-Case 'UE packaging preserves explicit default enablement and retains UAT metadata' {
+    Test-Case 'UE packaging uses the build engine patch, preserves default enablement and retains UAT metadata' {
         $enabledFixture = New-TestBridgeFixture $testRoot 'default enablement' $repoRoot $AssemblyPath
         $sourcePath = Join-Path $enabledFixture.Root 'ue_plugins\WyVehicleAssetBridge\WyVehicleAssetBridge.uplugin'
         foreach ($mode in @('true','false','absent','absent-uat-true')) {
             $source = [ordered]@{ FileVersion=3; Version=1; FriendlyName='source descriptor' }
             if ($mode -eq 'true') { $source.EnabledByDefault = $true }
             elseif ($mode -eq 'false') { $source.EnabledByDefault = $false }
+            $buildPatch = if ($mode -eq 'absent') { 11 } else { 4 }
+            Write-TestFile (Join-Path $enabledFixture.Engine 'Engine\Build\Build.version') (@{MajorVersion=5; MinorVersion=8; PatchVersion=$buildPatch} | ConvertTo-Json)
             Write-TestFile $sourcePath ($source | ConvertTo-Json)
             $sourceBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($sourcePath))
             Set-TestRun $enabledFixture @('UE') ('default-' + $mode)
@@ -102,11 +104,21 @@ try {
                 Assert-TestTrue ($descriptor.EnabledByDefault -is [bool]) 'Packaged default is not a JSON boolean.'
                 Assert-TestTrue ($descriptor.EnabledByDefault -eq ($mode -ne 'false')) 'Explicit source default was lost or an undeclared default was changed.'
             }
-            Assert-TestTrue ($descriptor.Installed -eq $true -and $descriptor.EngineVersion -eq '5.8.4-qa' -and $descriptor.Version -eq 47) 'UAT packaging metadata was replaced by source metadata.'
+            Assert-TestTrue ($descriptor.EngineVersion -eq "5.8.$buildPatch") 'Package EngineVersion must identify the exact build engine.'
+            Assert-TestTrue ($descriptor.Installed -eq $true -and $descriptor.Version -eq 47) 'UAT packaging metadata was replaced by source metadata.'
             Assert-TestTrue ($descriptor.Modules[0].LoadingPhase -eq 'PostEngineInit' -and $descriptor.Modules[0].PlatformAllowList[0] -eq 'Win64') 'UAT module metadata was changed.'
             Assert-TestTrue ($descriptor.UatOnly.Enabled -eq $false -and $descriptor.UatOnly.Tags[1] -eq 'beta' -and $descriptor.UatOnly.Number -eq 123) 'Unknown UAT fields were lost.'
             Assert-TestTrue ($sourceBytes -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($sourcePath))) 'Post-processing changed the source descriptor.'
             Assert-TestTrue (!(Test-Path -LiteralPath $enabledFixture.DeployUE)) 'BuildOnly deployed the test plugin.'
+        }
+        $versionFile = Join-Path $enabledFixture.Engine 'Engine\Build\Build.version'
+        $lastVersion = Read-TestVersion $enabledFixture.LatestUE
+        foreach ($invalid in @('{"MajorVersion":5,"MinorVersion":8}', '{"MajorVersion":5,"MinorVersion":8,"PatchVersion":-1}')) {
+            Write-TestFile $versionFile $invalid
+            $result = Invoke-TestBuild $enabledFixture @('-Target','UE','-BuildOnly')
+            Assert-Code $result $false
+            Assert-TestTrue ($result.Output.Contains('PatchVersion')) 'Invalid engine version did not identify the missing or invalid field.'
+            Assert-TestTrue ((Read-TestVersion $enabledFixture.LatestUE) -eq $lastVersion) 'Invalid engine version replaced the latest usable package.'
         }
     }
     Test-Case 'Either compiler failure and missing artifacts preserve both latest packages' {

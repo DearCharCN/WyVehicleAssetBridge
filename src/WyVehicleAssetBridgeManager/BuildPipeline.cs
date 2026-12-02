@@ -12,6 +12,7 @@ namespace WyVehicleAssetBridge.Setup
     {
         internal string Name, Source, BuildRoot, Stage, LogPath, ToolPath, DeployRoot, Destination;
         internal string ProjectFile, MaxInstall, SdkPath, Generator, Toolset, WindowsSdk, Configuration;
+        internal Version UnrealVersion;
         internal string VisualStudioPath = "", WindowsSdkPath = "";
     }
 
@@ -147,7 +148,10 @@ namespace WyVehicleAssetBridge.Setup
                 if (LocalConfig.PluginDisabled(LocalConfig.Json(t.ProjectFile))) throw new InvalidOperationException("该 UE 工程已禁用 WyVehicleAssetBridge。");
                 string engine = ReadPath("UE.EnginePath", true);
                 t.ToolPath = RequireFile(engine, @"Engine\Build\BatchFiles\RunUAT.bat");
-                if (Convert.ToInt32(LocalConfig.Json(RequireFile(engine, @"Engine\Build\Build.version"))["MajorVersion"]) != 5)
+                var buildVersion = LocalConfig.Json(RequireFile(engine, @"Engine\Build\Build.version"));
+                t.UnrealVersion = new Version(ReadVersionPart(buildVersion, "MajorVersion"),
+                    ReadVersionPart(buildVersion, "MinorVersion"), ReadVersionPart(buildVersion, "PatchVersion"));
+                if (t.UnrealVersion.Major != 5)
                     throw new InvalidDataException("构建需要 Unreal Engine 5。");
             }
             else
@@ -177,6 +181,14 @@ namespace WyVehicleAssetBridge.Setup
                         RequireFile(t.WindowsSdkPath, String.Format(relative, t.WindowsSdk));
             }
             return t;
+        }
+
+        private static int ReadVersionPart(IDictionary<string, object> buildVersion, string field)
+        {
+            object value;
+            if (!buildVersion.TryGetValue(field, out value) || !(value is int) || (int)value < 0 || (int)value > UInt16.MaxValue)
+                throw new InvalidDataException("引擎 Build.version 中的 " + field + " 缺失或无效。");
+            return (int)value;
         }
 
         private static void EnsureApplicationsClosed(IEnumerable<BuildTarget> targets)

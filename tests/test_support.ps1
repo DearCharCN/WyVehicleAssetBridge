@@ -154,7 +154,7 @@ function New-TestBridgeFixture([string]$Parent, [string]$Name, [string]$Reposito
         DeployMax=(Join-Path $root 'fake max\ApplicationPlugins\WyVehicleAssetBridge')
     }
     Write-TestFile (Join-Path $fixture.Project 'WangYue.uproject') '{"FileVersion":3,"EngineAssociation":"5.8"}'
-    Write-TestFile (Join-Path $fixture.Engine 'Engine\Build\Build.version') '{"MajorVersion":5,"MinorVersion":8}'
+    Write-TestFile (Join-Path $fixture.Engine 'Engine\Build\Build.version') '{"MajorVersion":5,"MinorVersion":8,"PatchVersion":4}'
     Write-TestFile (Join-Path $fixture.Engine 'Engine\Binaries\Win64\UnrealEditor.exe') 'fake editor is never launched'
     foreach ($relative in @('include\max.h','include\gup.h','lib\x64\Release\core.lib','lib\x64\Release\maxutil.lib','lib\x64\Release\gup.lib')) {
         Write-TestFile (Join-Path $fixture.MaxSdk $relative) 'fake Max SDK file'
@@ -268,11 +268,10 @@ try {
         foreach ($file in $files + @('version.txt')) {
             if ($plan.Missing -eq $role -and ($file.EndsWith('.dll') -or $file.EndsWith('.gup'))) { continue }
             if ($role -eq 'UE' -and $file.EndsWith('.uplugin')) {
-                # Model UAT's rewritten descriptor: it drops EnabledByDefault but
-                # adds packaging metadata that the manager must not overwrite.
+                # UAT drops the source default, uses a zero patch and adds packaging metadata.
                 $descriptor = [ordered]@{
                     FileVersion=3; Version=47; VersionName=$plan.Version
-                    EngineVersion='5.8.4-qa'; Installed=$true
+                    EngineVersion='5.8.0'; Installed=$true
                     Modules=@(@{ Name='WyVehicleAssetBridge'; Type='Editor'; LoadingPhase='PostEngineInit'; PlatformAllowList=@('Win64') })
                     UatOnly=@{ Enabled=$false; Tags=@('packaged','beta'); Number=123 }
                 }
