@@ -720,7 +720,7 @@ def check_blueprint_creation(session):
     bones = root["data"]["bones"]
     for side in ("FL", "FR", "BL", "BR"):
         brake = "D_Brake" + side
-        # A non-aligned socket must keep its authored orientation on either side.
+        # The mounting turn is relative to the socket, including a non-aligned socket.
         tilt = math.sin(math.pi / 8) if side.endswith("L") else -math.sin(math.pi / 8)
         bones.extend([dict(base_bone, name=brake, parent="Body", rotation=[0, 0, tilt, math.cos(math.pi / 8)]),
                       dict(base_bone, name="D_Wheel" + side, parent=brake, rotation=[tilt, 0, 0, math.cos(math.pi / 8)])])
@@ -780,8 +780,9 @@ def check_blueprint_creation(session):
             channels[brake] = ["Translation"]
         check(driving["wheel_components"] == attachments, f"Wheel components or sockets differ: {driving['wheel_components']}")
         for component_name in attachments:
+            rotation = [0, 0, 1, 0] if component_name.endswith("L") else [0, 0, 0, 1]
             near(driving["wheel_socket_transforms"][component_name],
-                 [[0, 0, 0], [0, 0, 0, 1], [1, 1, 1], [False, False, False]], component_name)
+                 [[0, 0, 0], rotation, [1, 1, 1], [False, False, False]], component_name)
         actual = session.command("ANIM_BONE_CHANNELS", anim_blueprint=abp)["bone_channels"]
         check(actual == channels, f"Wheel motion channels differ: {actual}")
         return driving

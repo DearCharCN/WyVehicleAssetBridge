@@ -130,6 +130,9 @@ bool AddWheelComponent(USimpleConstructionScript* SCS, USkeletalMeshComponent* B
     Visual->SetStaticMesh(Mesh);
     Visual->SetMobility(EComponentMobility::Movable);
     Visual->SetRelativeTransform(FTransform::Identity);
+    // Keep the left-side mounting turn on the visual part, outside the FGear bone axes.
+    if (Wheel.bLeft)
+        Visual->SetRelativeRotation(FRotator(0., 180., 0.));
     Visual->SetCollisionProfileName(UCollisionProfile::NoCollision_ProfileName);
     Visual->SetGenerateOverlapEvents(false);
     Node->SetParent(Body);
