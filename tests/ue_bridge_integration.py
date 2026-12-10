@@ -122,6 +122,8 @@ def bridge_test_tick(delta):
                                      for axle in car.get_components_by_class(unreal.FGearAxle)}
                 response["wheel_bones"] = {wheel.get_name(): str(wheel.get_editor_property("mBoneName"))
                                            for wheel in car.get_components_by_class(unreal.FGearWheel)}
+                response["tire_sizes"] = {opt.get_name(): [opt.get_editor_property("mRadius"), opt.get_editor_property("mWidth")]
+                                          for opt in car.get_components_by_class(unreal.FGearWheelOptions)}
                 body_mesh = next(c for c in car.get_components_by_class(unreal.SkeletalMeshComponent)
                                  if c.get_name() == "Mesh Component")
                 anim_class = body_mesh.get_editor_property("anim_class")
@@ -134,8 +136,7 @@ def bridge_test_tick(delta):
                     if asset and asset.get_outermost().get_path_name() in data.get("wheel_meshes", ()):
                         response["attachments"][component.get_name()] = [
                             asset.get_name(), str(component.get_attach_socket_name()), component.get_attach_parent() == body_mesh]
-                    if component.get_name().startswith(("Hub_0000_D_Wheel", "Tire_0000_D_Wheel", "BrakeF_D_Wheel",
-                                                        "BrakeR_D_Wheel", "BrakeB_D_Wheel")):
+                    if re.fullmatch(r"(?:(?:Hub|Tire)[FB]?_[0-9]{4}|Brake[FRB])_D_Wheel[FB][LR]", component.get_name()):
                         response["wheel_components"][component.get_name()] = [
                             asset.get_path_name() if asset else None, str(component.get_attach_socket_name()),
                             component.get_attach_parent() == body_mesh]
@@ -315,7 +316,7 @@ def bridge_test_tick(delta):
                 for name, slot in zip(names, slots):
                     material = slot.get_editor_property("material_interface")
                     bindings[name] = material.get_outermost().get_path_name() if material else None
-                response["meshes"][path] = {"bindings": bindings, "sections": sections}
+                response["meshes"][path] = {"slots": names, "bindings": bindings, "sections": sections}
             for path in data["instances"]:
                 obj = unreal.find_object(None, path + "." + path.rsplit("/", 1)[1])
                 if obj:
@@ -760,7 +761,7 @@ def check_blueprint_creation(session):
 
     parent_path = "/Script/UnrealSharp.WYAutomobileCS_C"
     has_parent = bool(session.command("INSPECT", paths=[parent_path])["classes"][parent_path])
-    def check_wheel_assembly(folder, suffix, front, rear):
+    def check_wheel_assembly(folder, suffix, front, rear, hubs=("Hub_0000", "Hub_0000"), tires=("Tire_0000", "Tire_0000")):
         bp = f"{folder}/Blueprint/BP_{name}_{suffix}"
         abp = f"{folder}/AnimBlueprint/ABP_{name}_{suffix}"
         driving = session.command("VEHICLE_DRIVING_DEFAULTS", blueprint=bp)
@@ -770,8 +771,9 @@ def check_blueprint_creation(session):
         for side in sides:
             wheel = "D_Wheel" + side
             brake = "D_Brake" + side
-            axle_part = front if side.startswith("F") else rear
-            visuals = [("Hub_0000", wheel), ("Tire_0000", wheel)]
+            axle = 0 if side.startswith("F") else 1
+            axle_part = (front, rear)[axle]
+            visuals = [(hubs[axle], wheel), (tires[axle], wheel)]
             if axle_part:
                 visuals.append((axle_part, brake))
             for part, socket_name in visuals:
@@ -786,6 +788,37 @@ def check_blueprint_creation(session):
         actual = session.command("ANIM_BONE_CHANNELS", anim_blueprint=abp)["bone_channels"]
         check(actual == channels, f"Wheel motion channels differ: {actual}")
         return driving
+
+    with session.case("A rear-only wheel cannot satisfy the front axle"):
+        values = items[:2] + [mesh("LOD0_" + part, "staticMesh") for part in ("HubB_0000", "TireB_0000")]
+        answer = write(values)
+        check(not answer["ok"] and all(s in answer["error"] for s in ("HubF_0000", "TireF_0000"))
+              and "HubB_0000" not in answer["error"], str(answer))
+        check(not session.read(vehicle), "Missing front wheels left partial assets")
+
+    for variant, supplied, hubs, tires in [
+        ("Split", ("HubF_0000", "HubB_0000", "TireF_0000", "TireB_0000"),
+         ("HubF_0000", "HubB_0000"), ("TireF_0000", "TireB_0000")),
+        ("Mixed", ("Hub_0000", "HubB_0000", "Tire_0000", "TireF_0000"),
+         ("Hub_0000", "HubB_0000"), ("TireF_0000", "Tire_0000")),
+    ]:
+        with session.case(f"{variant} wheel meshes resolve by axle"):
+            values = items[:2] + [mesh("LOD0_" + part, "staticMesh") for part in supplied]
+            for value in values[2:]:
+                if value["id"] == "LOD0_" + tires[1]:
+                    for position in value["data"]["positions"]:
+                        position[0] *= 2
+                        position[1] *= 3
+            target = dict(vehicle, variant=variant)
+            answer = write(values, target)
+            if has_parent:
+                check(answer["ok"], str(answer))
+                folder = f"/Game/Vehicle/SportsCar/{name}/{name}_{variant}"
+                driving = check_wheel_assembly(folder, variant, None, None, hubs, tires)
+                near(driving["tire_sizes"], {"Front Wheel Options": [0.05, 0.1], "Rear Wheel Options": [0.1, 0.3]}, variant)
+            else:
+                check(not answer["ok"] and "WYAutomobileCS" in answer["error"], str(answer))
+                check(not session.read(target), "Dependency failure left partial wheel assets")
 
     for variant, front, rear in (
         ("NoCalipers", None, None),
@@ -919,7 +952,8 @@ def check_static_mesh_names(session):
     def asset_copy(source, destination):
         session.command("COPY_TEST_STATIC", source=object_path(source), destination=destination)
 
-    parts = ("Tire_0000", "Tire_1001", "Hub_0000", "Hub_1001", "BrakeF", "BrakeB", "BrakeR")
+    parts = ("Tire_0000", "Tire_1001", "Hub_0000", "Hub_1001", "HubF_0000", "HubB_0000",
+             "TireF_0000", "TireB_0000", "HubB_0082", "TireF_0143", "BrakeF", "BrakeB", "BrakeR")
     lod0 = mesh("LOD0_Tire_0000", "staticMesh")
     lod1 = mesh("LOD1_Tire_0000", "staticMesh", lod=1, seed=1, triangle=True)
     canonical = package(seed, "SM_Tire_0000")
@@ -1016,7 +1050,8 @@ def check_material_slots(session, root):
     body = named(mesh("LOD0_Body"), [(0, paint), (37, glass), (60, unused)], [0, 37])
     door = named(mesh("LOD0_DoorModelFL", offset=(20, 0, 0)), [(37, carbon), (0, existing)], [37, 0])
     coarse = named(mesh("LOD1_Body", lod=1), [(2, glass), (8, paint)], [2, 8])
-    tire = named(mesh("LOD0_Tire_0000", "staticMesh"), [(24, rubber), (3, glass)], [24, 3])
+    tire = named(mesh("LOD0_Tire_0000", "staticMesh"), [(24, rubber), (3, glass)] +
+                 [(40+i, "Unused_" + str(i)) for i in range(6)], [24, 3])
     tire1 = named(mesh("LOD1_Tire_0000", "staticMesh", 1), [(0, glass), (1, rubber)], [0, 1])
     meshes = {sk: 2, sm: 2}
     with session.case("A missing master or incompatible existing asset aborts the material and mesh batch"):
@@ -1057,11 +1092,12 @@ def check_material_slots(session, root):
             payload = before[source["id"]]["data"]
             check(payload["materialIds"] == source["data"]["materialIds"], f"Lost original face IDs: {payload}")
             slots = {s["id"]: s["name"] for s in payload["materialSlots"]}
-            for slot in source["data"]["materialSlots"]:
-                check(slots.get(slot["id"]) == slot["name"], f"Lost source slot {slot}: {slots}")
+            used = set(source["data"]["materialIds"])
+            check(slots == {s["id"]: s["name"] for s in source["data"]["materialSlots"] if s["id"] in used},
+                  f"Expected exactly the face-used local slots: {slots}")
         result = inspect([paint, glass, carbon, rubber, unused, existing], meshes)
         for n, master in [(paint, "paint"), (glass, "glass"), (carbon, "carbon"), (rubber, "pbr"),
-                          (unused, "pbr"), (existing, "carbon")]:
+                          (existing, "carbon")]:
             obj = result["instances"][f"{folder}/{n}"]
             check(obj and obj["class"] == "MaterialInstanceConstant" and obj["parent"] == masters[master], f"{n}: {obj}")
         check(result["instances"][f"{folder}/{existing}"]["parameters"].get("BridgeWear") == 0.375,
@@ -1072,7 +1108,9 @@ def check_material_slots(session, root):
                 check(set(info["sections"][lod]) == used, f"LOD {lod} render sections of {path}: {info}")
                 for n in used:
                     check(info["bindings"][n] == f"{folder}/{n}", f"Mesh material slot references wrong object: {info}")
-        check(result["meshes"][sk]["bindings"][unused] == f"{folder}/{unused}", "Declared unused material slot disappeared")
+        check(result["instances"][f"{folder}/{unused}"] is None, "Created an instance for unused faces")
+        check(len(result["meshes"][sk]["slots"]) == 4 and len(result["meshes"][sm]["slots"]) == 2,
+              f"Unexpected asset slot counts: {result}")
         session.write(car, [body, tire], before)
         before = session.read(car)
         check(inspect([paint, glass, carbon, rubber, unused, existing], meshes) == result, "Repeated push changed slots or instances")
@@ -1092,6 +1130,28 @@ def check_material_slots(session, root):
         session.command("REDO")
         check_faces(session.read(car), body, ["NewTrim", paint])
         check(inspect(["NewTrim"])["instances"][new_path]["parent"] == masters["pbr"], "Redo did not restore MI")
+
+    with session.case("Changing the last use of a material compacts shared slots and survives undo, redo and repeat sync"):
+        old = session.read(car)
+        single = named(door, [(0, paint), (37, carbon)], [0, 0])
+        tire_only = named(tire, [(3, glass)], [3, 3])
+        tire_far = named(tire1, [(0, glass)], [0, 0])
+        session.write(car, [single, tire_only, tire_far], old)
+        state = inspect([], meshes)["meshes"]
+        check(set(state[sk]["slots"]) == {paint, glass, "NewTrim"} and len(state[sk]["slots"]) == 3, str(state))
+        check(state[sm]["slots"] == [glass] and state[sm]["sections"] == [[glass], [glass]], str(state))
+        compact = session.read(car)
+        for scope, names in [(body, ["NewTrim", paint]), (single, [paint]*2), (coarse, [glass, paint])]:
+            check_faces(compact, scope, names)
+        session.write(car, [single, tire_only, tire_far], compact)
+        check(inspect([], meshes)["meshes"] == state, "Repeated synchronization changed compacted slots")
+        session.command("UNDO")
+        session.command("UNDO")
+        restored = inspect([], meshes)["meshes"]
+        check(len(restored[sk]["slots"]) == 5 and len(restored[sm]["slots"]) == 2, str(restored))
+        session.command("REDO")
+        check(inspect([], meshes)["meshes"] == state, "Redo lost the compacted slot indices")
+        session.command("UNDO")
 
     with session.case("Unsaved UE slot renames and section reassignment are visible in mesh readback"):
         session.command("EDIT_MESH_SLOTS", mesh=sm, lod=0, rename=rubber, new_name="ArtistTread", target=glass)
@@ -1171,7 +1231,9 @@ def check_vehicle_material_textures(session, root):
 
     body_part, seat, authored = "Body_Trim_FL", "Seat_Pad_FL", "Custom_Trim"
     special = ["CarPaint", "Glass01", "CarbonJoin"]
-    body = named_mesh("LOD0_Body", "skeletalPart", [body_part, seat, *special])
+    body = named_mesh("LOD0_Body", "skeletalPart", [body_part, seat])
+    finish = named_mesh("LOD0_Hood", "skeletalPart", special[:2])
+    trim = named_mesh("LOD0_Interior", "skeletalPart", [special[2], seat])
     wheel = named_mesh("LOD0_Tire_0000", "staticMesh", [body_part, authored])
     targets = [body_part, seat, authored, *special]
     all_maps = {k: texture(body_part, s) for k, s in parameters.items()}
@@ -1187,9 +1249,9 @@ def check_vehicle_material_textures(session, root):
         session.command("TEXTURE_FIXTURES", packages=available)
         session.command("MATERIAL_FIXTURE", kind="instance", package=instance(authored), parent=pbr, textures={"Color_Tex": donor})
         check(session.call({"op": "read", "vehicle": car})["empty"], "Textures and prebuilt MIs blocked first creation")
-        session.write(car, [root, body, wheel], {})
+        session.write(car, [root, body, finish, trim, wheel], {})
         before = session.read(car)
-        for source in (body, wheel):
+        for source in (body, finish, trim, wheel):
             received = {s["id"]: (s["name"], s["asset"]) for s in before[source["id"]]["data"]["materialSlots"]}
             for slot in source["data"]["materialSlots"]:
                 short = slot["name"]
@@ -1454,7 +1516,8 @@ def run_suite(session):
         edited["data"]["uvs"][1][2] = [0.17, 0.86]
         edited["data"]["normals"][2] = [0.6, 0, 0.8]
         edited["data"]["tangents"][2] = [0.8, 0, -0.6, -1]
-        edited["data"]["colors"][2] = [0.31, 0.67, 0.49, 0.84]
+        # Max map channels and UE source mesh colors retain floating-point values outside [0, 1].
+        edited["data"]["colors"][2] = [-0.000742, 1.030968, 0.49, 11.0]
         session.write(vehicle, [edited], baseline)
         before = session.read(vehicle)
         assert_mesh(before[a0["id"]], edited)
@@ -1621,6 +1684,8 @@ def run_suite(session):
                    for side in ("FL", "FR", "BL", "BR", "RL", "RR") for suffix in ("", "_0007")]
         mirrors = [item("hullInput", "LOD0_Mirror" + side + suffix, 0, window_shape)
                    for side in ("FL", "FR", "Center") for suffix in ("", "_0000")]
+        wheels = [item("hullInput", f"LOD0_{part}{axle}_0017", 0, window_shape)
+                  for part in ("Hub", "Tire") for axle in ("F", "B")]
         def hulls(options, inputs):
             response = session.call({"op": "hulls", "settings": options, "items": inputs})
             check("worldZ" not in response, "A request without explicit worldZ received a projection receipt")
@@ -1629,6 +1694,7 @@ def run_suite(session):
         for options in [{"mode": "single"}, settings]:
             reference = hulls(options, hull_inputs)
             check(reference == hulls(options, hull_inputs + mirrors), f"Outlying mirrors enlarged collision for {options}")
+            check(reference == hulls(options, hull_inputs + wheels), f"Outlying wheels enlarged collision for {options}")
             body_hulls = ["Body"] if options["mode"] == "single" else ["BodyUpper", "BodyLower"]
             for window in windows:
                 with_window = hulls(options, hull_inputs + [window])

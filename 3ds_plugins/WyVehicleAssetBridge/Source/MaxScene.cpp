@@ -5,6 +5,7 @@
 #include <geom/dpoint3.h>
 #include <geom/dmatrix3.h>
 #include <triobj.h>
+#include <polyobj.h>
 #include <stdmat.h>
 #include <iparamb2.h>
 #include <modstack.h>
@@ -307,10 +308,10 @@ Matrix3 ObjectFrame(INode *node, const Matrix3 &frame, const SkinInfo &skin)
         Require(skin.skin->GetSkinInitTM(node, object, true) == SKIN_OK, "Missing Skin bind transform");
     return object * Invert(frame);
 }
-Mesh CopyMesh(INode *node, const SkinInfo &skin)
+Mesh CopyMesh(INode *node, const SkinInfo &skin, bool baseOnly = false)
 {
     node->EvalWorldState(ReferenceTime);
-    Object *object = skin.skin ? node->GetObjectRef()->FindBaseObject()->Eval(ReferenceTime).obj
+    Object *object = skin.skin || baseOnly ? node->GetObjectRef()->FindBaseObject()->Eval(ReferenceTime).obj
                                : node->EvalWorldState(ReferenceTime).obj;
     Require(object && object->CanConvertToType(triObjectClassID),
             "Node is not a triangle-convertible mesh: " + Utf8(node->GetName()));
@@ -387,9 +388,11 @@ MaterialBindings BoundMaterials(Mtl *material, const std::set<MtlID> &faceIds)
 Json ReadMaterialSlots(INode *node, const std::vector<MtlID> &faceIds, std::string &source)
 {
     Json slots = Json::array();
-    const auto bindings = BoundMaterials(node->GetMtl(), {faceIds.begin(), faceIds.end()});
+    const std::set<MtlID> used(faceIds.begin(), faceIds.end());
+    const auto bindings = BoundMaterials(node->GetMtl(), used);
     for (const auto &[id, material] : bindings)
     {
+        if (!used.count(id)) continue;
         auto name = Utf8(material->GetName());
         Require(!name.empty(), "请为 Max 材质命名：" + Utf8(node->GetName()) + "，材质 ID " + std::to_string(id + 1));
         slots.push_back({{"id", id}, {"name", name}});
@@ -505,14 +508,15 @@ Matrix3 CollisionPositionFrame(INode *node, const Matrix3 &vehicleFrame, Matrix3
     return objectFrame;
 }
 
-void CaptureMesh(INode *node, const Matrix3 &frame, MeshKind kind, bool tangents, bool allowCache, MeshSnapshot &data)
+void CaptureMesh(INode *node, const Matrix3 &frame, MeshKind kind, bool tangents, bool allowCache, MeshSnapshot &data,
+                 bool blenderLocal = false)
 {
     const bool skinned = kind == MeshKind::Skeletal;
-    SkinInfo skin = Skin(node, skinned);
+    SkinInfo skin = Skin(node, skinned && !blenderLocal);
     Require(!skinned || skin.skin, "Skeletal part has no Skin modifier: " + Utf8(node->GetName()));
     Require(skinned || !skin.skin, "Static mesh unexpectedly has Skin");
-    Mesh mesh = CopyMesh(node, skin);
-    Matrix3 object = ObjectFrame(node, frame, skin);
+    Mesh mesh = CopyMesh(node, skin, blenderLocal);
+    Matrix3 object = blenderLocal ? Matrix3() : ObjectFrame(node, frame, skin);
     const bool flipped = ReverseFaceOrder(object, kind);
     const int order[2][3] = {{0, 1, 2}, {0, 2, 1}};
     const double cmPerUnit = Cm();
@@ -534,7 +538,7 @@ void CaptureMesh(INode *node, const Matrix3 &frame, MeshKind kind, bool tangents
     for (int ch = 1; ch < mesh.getNumMaps(); ++ch)
         if (mesh.mapSupport(ch))
             uvCount = ch;
-    Require(uvCount <= 8, "More than eight UV channels cannot be transferred to UE");
+    Require(uvCount <= 8, "最高启用 UV 通道为 " + std::to_string(uvCount) + "，请将所需 UV 整理到通道 1–8 并清除更高通道。");
     data.uvs.resize(uvCount);
     for (auto &channel : data.uvs)
         channel.reserve(corners);
@@ -576,20 +580,28 @@ void CaptureMesh(INode *node, const Matrix3 &frame, MeshKind kind, bool tangents
         Require(context && context->GetNumPoints() == mesh.getNumVerts(),
                 "Skin point count differs from base topology");
         std::map<std::string, INode *> allowed;
-        INode *root = Find("Root");
-        Require(root, "Skin requires Root");
-        allowed.emplace("Root", root);
-        Walk(root, [&](INode *n) {
-            Require(allowed.emplace(Utf8(n->GetName()), n).second, "Duplicate bone name under Root");
-        });
+        if (!blenderLocal)
+        {
+            INode *root = Find("Root");
+            Require(root, "Skin requires Root");
+            allowed.emplace("Root", root);
+            Walk(root, [&](INode *n) {
+                Require(allowed.emplace(Utf8(n->GetName()), n).second, "Duplicate bone name under Root");
+            });
+        }
         data.bones.resize(skin.skin->GetNumBones());
         for (int i = 0; i < skin.skin->GetNumBones(); ++i)
         {
             INode *bone = skin.skin->GetBone(i);
             Require(bone, "Skin references a missing bone");
             auto name = Utf8(bone->GetName());
-            auto found = allowed.find(name);
-            Require(found != allowed.end() && found->second == bone, "Skin influence is outside Root");
+            if (blenderLocal)
+                Require(allowed.emplace(name, bone).second, "Skin 骨骼重名：" + name);
+            else
+            {
+                auto found = allowed.find(name);
+                Require(found != allowed.end() && found->second == bone, "Skin influence is outside Root");
+            }
             data.bones[i] = name;
         }
         data.weightEnds.reserve(mesh.getNumVerts());
@@ -951,11 +963,9 @@ void CheckMesh(const Json &data, std::set<std::string> *requiredBones)
         {
             PaintProgress(checked++);
             Require(c.is_array() && c.size() == 4, "Invalid RGBA");
+            // UE stores source mesh colors as floats and accepts components up to this magnitude.
             for (const auto &v : c)
-            {
-                float f = Number(v);
-                Require(f >= 0 && f <= 1, "RGBA outside [0,1]");
-            }
+                Require(std::abs(Number(v)) <= 1.e8f, "Excessive RGBA component");
         }
     if (data.contains("tangents"))
         for (const auto &t : data["tangents"])
@@ -1191,7 +1201,7 @@ void CacheTangents(INode *node, const Matrix3 &frame, MeshKind kind, const Json 
     geometry["normals"] = actual.normals;
     CacheMeshData(node->GetObjectRef()->FindBaseObject(), TangentChunk, cache);
 }
-void InstallSkin(INode *node, Modifier *modifier, const Json &data)
+void InstallSkin(INode *node, Modifier *modifier, const Json &data, const std::vector<INode *> &retainedBones = {})
 {
     auto *importer = static_cast<ISkinImportData *>(modifier->GetInterface(I_SKINIMPORTDATA));
     Require(importer, "Skin import interface unavailable");
@@ -1202,6 +1212,18 @@ void InstallSkin(INode *node, Modifier *modifier, const Json &data)
     for (int i = 0; i < skin->GetNumBones(); ++i)
         existing.insert(skin->GetBone(i));
     std::map<std::string, INode *> bones;
+    const auto addBone = [&](const std::string &name, INode *bone) {
+        if (existing.insert(bone).second)
+            Require(importer->AddBoneEx(bone, FALSE) != FALSE, "Cannot add Skin bone");
+        bones.emplace(name, bone);
+    };
+    // UE sends painted weights. Keep editable influences already registered on this Max part.
+    for (INode *bone : retainedBones)
+    {
+        const auto name = Utf8(bone->GetName());
+        if (FindBone(name) == bone)
+            addBone(name, bone);
+    }
     for (const auto &vertex : data["weights"])
         for (const auto &weight : vertex)
         {
@@ -1210,9 +1232,7 @@ void InstallSkin(INode *node, Modifier *modifier, const Json &data)
             {
                 INode *bone = FindBone(name);
                 Require(bone, "Missing influence bone under Root: " + name);
-                bones[name] = bone;
-                if (!existing.count(bone))
-                    Require(importer->AddBoneEx(bone, FALSE) != FALSE, "Cannot add Skin bone");
+                addBone(name, bone);
             }
         }
     Require(importer->SetSkinTm(node, node->GetObjTMBeforeWSM(ReferenceTime),
@@ -1316,12 +1336,16 @@ void ReceiveMaterials(INode *node, TriObject *tri, const Json &item, SingleRefMa
     if (!cached.empty() && !source.empty())
         CacheMeshData(tri, MaterialChunk, {{"source", source}, {"slots", cached}, {"vehicleMaterialNames", true}});
     for (const auto &[id, material] : BoundMaterials(current, faceIds))
-        effectiveNames.emplace(id, Utf8(material->GetName()));
+        if (faceIds.count(id) || wanted.count(id))
+            effectiveNames.emplace(id, Utf8(material->GetName()));
     if (effectiveNames == wanted)
     {
         owner.SetRef(current);
         return;
     }
+    if (current && current->ClassID() == MULTI_MATERIAL_CLASS_ID)
+        for (const auto &[id, material] : BoundMaterials(current, {}))
+            if (!faceIds.count(id)) wanted.emplace(id, Utf8(material->GetName()));
     if (wanted.empty())
         return;
 
@@ -1439,14 +1463,21 @@ void WriteMesh(const Json &item, const Matrix3 &frame)
     const MeshKind kind = item.at("kind") == "skeletalPart" ? MeshKind::Skeletal : MeshKind::Static;
     const bool skinned = kind == MeshKind::Skeletal;
     INode *node = Find(name);
+    std::vector<INode *> retainedBones;
     Matrix3 object;
     if (node)
     {
         auto skin = Skin(node, skinned);
         object = ObjectFrame(node, frame, skin);
         if (skin.skin)
+        {
             Require(Near(node->GetObjTMBeforeWSM(ReferenceTime), object * frame),
                     "Receiving a part requires its reference pose at frame zero");
+            if (skinned)
+                for (int i = 0; i < skin.skin->GetNumBones(); ++i)
+                    if (auto *bone = skin.skin->GetBone(i))
+                        retainedBones.push_back(bone);
+        }
     }
     auto *tri = BuildMesh(item.at("data"), object, kind);
     SingleRefMaker owner(tri);
@@ -1484,7 +1515,7 @@ void WriteMesh(const Json &item, const Matrix3 &frame)
     if (skinned)
     {
         PauseHold pause;
-        InstallSkin(node, modifier, item.at("data"));
+        InstallSkin(node, modifier, item.at("data"), retainedBones);
     }
     CacheTangents(node, frame, kind, item.at("data"));
 }
@@ -1848,7 +1879,7 @@ Json SceneIndex(bool includeOutlineNodes)
             children.push_back(NodeKey(child));
         });
     }
-    static const std::regex pattern("^LOD([0-9]+)_(.+)$"), statics("^((Tire|Hub)_[0-9]{4}|BrakeB|BrakeF|BrakeR)$"),
+    static const std::regex pattern("^LOD([0-9]+)_(.+)$"), statics("^((Tire|Hub)[FB]?_[0-9]{4}|BrakeB|BrakeF|BrakeR)$"),
         skeletal("^(Body|DoorModelFL|DoorModelFR|DoorWindowFL|DoorWindowFR|Engine|FrontKit|RearKit|Hood|"
                  "Interior|MirrorFL|MirrorFR|SeatFL|SeatFR|Sidepedals|Spoiler|SteerWheel)(_[0-9]{4})?$");
     std::set<std::string> names;
@@ -2155,6 +2186,70 @@ nlohmann::json WyReadScene()
 {
     return WyReadScene(RunHere);
 }
+nlohmann::json WyPreflightScene()
+{
+    Json result = {{"errors", Json::array()}, {"meshes", Json::object()}};
+    try
+    {
+        const auto index = SceneIndex(false);
+        result["vehicle"] = index.at("vehicle");
+        std::set<std::string> hullNames;
+        const auto check = [&](const Json &key, const std::string &kind) {
+            auto name = key.at("name").get<std::string>();
+            if (kind == "staticMesh" || kind == "skeletalPart") result["meshes"][name] = nullptr;
+            try
+            {
+                auto row = ReadIndexedNode(RunHere, key, kind, index.at("frame"));
+                if (row.contains("error")) Fail(row.at("error").get<std::string>());
+                if (!row.contains("data") || kind == "skeleton") return;
+                const auto &data = row.at("data");
+                std::set<std::string> bones;
+                CheckMesh(data, kind == "skeletalPart" ? &bones : nullptr);
+                if (kind != "physics")
+                {
+                    Require(data.at("positions").size() <= 2000000 && data.at("triangles").size() <= 2000000,
+                            "UE 单个网格最多支持 200 万顶点、200 万三角面");
+                    Require(!data.at("uvs").empty(), "缺少 UV 通道 1，请展开 UV");
+                    std::set<int> used;
+                    for (const auto &id : data.at("materialIds")) used.insert(id.get<int>() + 1);
+                    result["meshes"][name] = used;
+                }
+                else
+                {
+                    Require(hullNames.insert(name).second, "碰撞子网格重名，请使用唯一名称");
+                    Require(hullNames.size() <= 512, "BodyCollider 最多支持 512 个凸包");
+                    const auto &points = data.at("positions"), &faces = data.at("triangles");
+                    Require(points.size() <= 100000 && faces.size() <= 200000, "单个凸包最多支持 10 万顶点和 20 万三角面");
+                    const DPoint3 origin = CollisionPoint(points.at(faces.at(0).at(0).get<size_t>()));
+                    DPoint3 edge(0., 0., 0.), normal(0., 0., 0.);
+                    bool volume = false;
+                    for (const auto &face : faces)
+                    {
+                        for (const auto &id : face)
+                        {
+                            const DPoint3 offset = CollisionPoint(points.at(id.get<size_t>())) - origin;
+                            if (Length(edge) == 0.) edge = offset;
+                            else if (Length(normal) == 0.) normal = CrossProd(edge, offset);
+                            else if (std::abs(DotProd(normal, offset)) > 1.e-8 * Length(normal)) volume = true;
+                        }
+                        if (volume) break;
+                    }
+                    Require(volume, "凸碰撞的面顶点共面或退化，请使用至少四个非共面顶点");
+                }
+            }
+            catch (const std::exception &e) { result["errors"].push_back({name, e.what()}); }
+        };
+        for (const auto &part : index.at("parts"))
+        {
+            const auto kind = part.at("kind").get<std::string>();
+            if (kind == "physics")
+                for (const auto &child : part.at("children")) check(child, kind);
+            else check(part.at("node"), kind);
+        }
+    }
+    catch (const std::exception &e) { result["errors"].push_back({"场景", e.what()}); }
+    return result;
+}
 nlohmann::json WyReadSceneContext()
 {
     MainThread();
@@ -2304,7 +2399,7 @@ namespace
 {
 bool IsColliderSource(INode *node)
 {
-    static const std::regex excluded("^(Tire|Hub|Brake[BRF]?)(_[0-9]{4})?$");
+    static const std::regex excluded("^((Tire|Hub)[FB]?|Brake[BRF]?)(_[0-9]{4})?$");
     const std::string name = Utf8(node->GetName());
     const std::string part = name.rfind("LOD0_", 0) == 0 ? name.substr(5) : name;
     return part.rfind("Mirror", 0) != 0 && !std::regex_match(part, excluded);
@@ -2599,4 +2694,256 @@ std::size_t WyReplaceSelectedWithHulls(const Json &state, const Json &results, c
         }
         return Json(prepared.size());
     }).get<std::size_t>();
+}
+
+namespace
+{
+// Polygon corners refer to the existing triangle-corner attribute arrays, including UV seams.
+Json BlenderPolygonCorners(Object* object, const MeshSnapshot& mesh)
+{
+    Json polygons = Json::array();
+    if (!object->IsSubClassOf(polyObjectClassID)) return polygons;
+    const MNMesh& poly = static_cast<PolyObject*>(object)->GetMesh();
+    size_t tri = 0;
+    for (int i = 0; i < poly.numf; ++i)
+    {
+        const MNFace& f = poly.f[i];
+        if (f.GetFlag(MN_DEAD)) continue;
+        std::map<int, size_t> corners;
+        for (int j = 0; j < f.deg - 2; ++j, ++tri)
+        {
+            if (tri >= mesh.triangles.size()) return Json::array();
+            for (int c = 0; c < 3; ++c) corners.emplace(mesh.triangles[tri][c], tri * 3 + c);
+        }
+        Json face = Json::array();
+        for (int c = 0; c < f.deg; ++c)
+        {
+            auto found = corners.find(f.vtx[c]);
+            if (found == corners.end()) return Json::array();
+            face.push_back(found->second);
+        }
+        polygons.push_back(std::move(face));
+    }
+    return tri == mesh.triangles.size() ? polygons : Json::array();
+}
+
+Json BlenderRow(INode* node)
+{
+    Require(node->GetObjOrWSMRef() == node->GetObjectRef(), "模型有世界空间修改器，请先确认修改器堆栈。");
+    const auto skin = Skin(node, false);
+    // Blender edits the base cage. A modifier below Skin can change its point-to-weight mapping.
+    bool belowSkin = false;
+    for (auto* obj = node->GetObjectRef(); obj->SuperClassID() == GEN_DERIVOB_CLASS_ID;)
+    {
+        auto* derived = static_cast<IDerivedObject*>(obj);
+        for (int i = 0; i < derived->NumModifiers(); ++i)
+        {
+            Require(!belowSkin, "Skin 下方还有修改器，无法确认基础顶点与权重的对应关系。");
+            if (derived->GetModifier(i) == skin.modifier) belowSkin = true;
+        }
+        obj = derived->GetObjRef();
+    }
+    const auto kind = skin.skin ? MeshKind::Skeletal : MeshKind::Static;
+    MeshSnapshot mesh;
+    CaptureMesh(node, Matrix3(), kind, false, false, mesh, true);
+    auto* object = node->GetObjectRef()->FindBaseObject()->Eval(ReferenceTime).obj;
+    Matrix3 objectTM = node->GetObjTMBeforeWSM(ReferenceTime), pivot = node->GetNodeTM(ReferenceTime);
+    Json binds = Json::object();
+    if (skin.skin)
+    {
+        Require(skin.skin->GetSkinInitTM(node, objectTM, true) == SKIN_OK &&
+                skin.skin->GetSkinInitTM(node, pivot, false) == SKIN_OK, "无法读取 Skin 绑定姿势。");
+        for (int i = 0; i < skin.skin->GetNumBones(); ++i)
+        {
+            auto* bone = skin.skin->GetBone(i);
+            Matrix3 obj, tm;
+            Require(skin.skin->GetBoneInitTM(bone, obj, true) == SKIN_OK &&
+                    skin.skin->GetBoneInitTM(bone, tm, false) == SKIN_OK, "无法读取骨骼绑定姿势。");
+            binds[mesh.bones[i]] = {bone->GetHandle(), FrameRows(obj), FrameRows(tm)};
+        }
+    }
+    Invert(objectTM);
+    Invert(pivot);
+    auto row = Json{{"id", std::to_string(node->GetHandle())}, {"name", Utf8(node->GetName())},
+                    {"cm", Cm()}, {"object", FrameRows(objectTM)}, {"pivot", FrameRows(pivot)},
+                    {"bones", std::move(binds)}, {"polygons", BlenderPolygonCorners(object, mesh)}, {"data", mesh.Data()}};
+    auto& data = row["data"];
+    data.erase("tangents");
+    const std::set<MtlID> used(mesh.materialIds.begin(), mesh.materialIds.end());
+    for (const auto& [id, mat] : BoundMaterials(node->GetMtl(), used))
+        data["materialSlots"].push_back({{"id", id}, {"name", Utf8(mat->GetName())}});
+    if (skin.skin && skin.skin->GetDQBlending())
+    {
+        auto* context = skin.skin->GetContextInterface(node);
+        for (int i = 0; i < context->GetNumPoints(); ++i) data["dq"].push_back(context->GetDQBlendWeight(i));
+    }
+    return row;
+}
+
+Json BlenderStamp(INode* node, const Json& row)
+{
+    auto key = NodeKey(node);
+    key["anim"] = Animatable::GetHandleByAnim(node);
+    auto& modifiers = key["modifiers"] = Json::array();
+    // Converting to Editable Poly can replace an identical base object. The row digest covers its data.
+    for (Object* obj = node->GetObjectRef(); obj->SuperClassID() == GEN_DERIVOB_CLASS_ID;)
+    {
+        auto* stack = static_cast<IDerivedObject*>(obj);
+        for (int i = 0; i < stack->NumModifiers(); ++i)
+            modifiers.push_back(Animatable::GetHandleByAnim(stack->GetModifier(i)));
+        obj = stack->GetObjRef();
+    }
+    auto bytes = Json::to_cbor(row);
+    return {std::move(key), HullArrayDigest(bytes)};
+}
+
+void ApplyBlenderRow(INode* node, const Json& data, const Json& source)
+{
+    const auto old = Skin(node, false);
+    std::set<std::string> influences;
+    CheckMesh(data, old.skin ? &influences : nullptr);
+    const auto& bones = source.at("bones");
+    for (const auto& name : influences)
+        Require(bones.contains(name), "顶点组不在这个模型的 Skin 骨骼列表中：" + name);
+    auto* tri = BuildMesh(data, Matrix3(), MeshKind::Static);
+    SingleRefMaker triOwner(tri);
+    if (data.contains("edges"))
+    {
+        auto& mesh = tri->GetMesh();
+        const auto& edges = data.at("edges");
+        Require(edges.is_array() && edges.size() == static_cast<size_t>(mesh.getNumFaces()), "多边形边数不匹配。");
+        for (int i = 0; i < mesh.getNumFaces(); ++i)
+        {
+            int mask = edges[i].get<int>();
+            Require(mask >= 0 && mask <= 7, "无效的多边形边标记。");
+            mesh.faces[i].setEdgeVisFlags(mask & 1, mask & 2, mask & 4);
+        }
+    }
+    auto* poly = tri->ConvertToType(ReferenceTime, polyObjectClassID);
+    Require(poly && poly->IsSubClassOf(polyObjectClassID), "无法重建多边形。");
+    SingleRefMaker polyOwner(poly);
+    Object* base = poly->CollapseObject();
+    Require(base && base->IsSubClassOf(polyObjectClassID), "无法创建可编辑多边形。");
+    SingleRefMaker baseOwner(base);
+    auto* pipeline = node->GetObjectRef();
+    if (pipeline == pipeline->FindBaseObject())
+    {
+        ReplaceObject(node, base);
+        return;
+    }
+    // Replace only the base cage of this instance. Preserve modifiers, their local data and external scene targets.
+    auto remap = std::unique_ptr<RemapDir, void(*)(RemapDir*)>(NewRemapDir(), [](RemapDir* p){ p->DeleteThis(); });
+    Walk(GetCOREInterface()->GetRootNode(), [&](INode* target){ remap->AddEntry(target, target); });
+    remap->AddEntry(pipeline->FindBaseObject(), base);
+    auto* replacement = static_cast<Object*>(remap->CloneRef(pipeline));
+    Require(replacement, "无法复制原修改器堆栈。");
+    SingleRefMaker replacementOwner(replacement);
+    remap->Backpatch();
+    Require(replacement->FindBaseObject() == base, "无法替换堆栈中的基础网格。");
+    ReplaceObject(node, replacement);
+    if (!old.skin) return;
+    PauseHold pause;
+    const auto copied = Skin(node, false);
+    Require(copied.modifier && copied.modifier != old.modifier, "未复制原 Skin。");
+    auto* importer = static_cast<ISkinImportData*>(copied.modifier->GetInterface(I_SKINIMPORTDATA));
+    Require(importer, "无法写入 Skin。");
+    node->EvalWorldState(ReferenceTime);
+    Require(importer->SetSkinTm(node, ReadFrameRows(source.at("object")), ReadFrameRows(source.at("pivot"))), "无法恢复 Skin 绑定姿势。");
+    std::map<std::string, INode*> palette;
+    for (int i = 0; i < copied.skin->GetNumBones(); ++i)
+    {
+        auto* bone = copied.skin->GetBone(i);
+        const auto name = Utf8(bone->GetName());
+        const auto& bind = bones.at(name);
+        Require(bone->GetHandle() == bind.at(0) && importer->SetBoneTm(bone, ReadFrameRows(bind[1]), ReadFrameRows(bind[2])),
+                "无法恢复原骨骼：" + name);
+        palette.emplace(name, bone);
+    }
+    Require(palette.size() == bones.size(), "复制 Skin 后骨骼列表不完整。");
+    auto* context = copied.skin->GetContextInterface(node);
+    const auto& vertices = data.at("weights");
+    Require(context && context->GetNumPoints() == static_cast<int>(vertices.size()), "Skin 顶点数与返回网格不匹配。");
+    const bool dq = copied.skin->GetDQBlending() != FALSE;
+    if (dq) Require(data.contains("dq") && data.at("dq").size() == vertices.size(), "缺少双四元数混合权重。");
+    for (size_t i = 0; i < vertices.size(); ++i)
+    {
+        Tab<INode*> nodes;
+        Tab<float> weights;
+        for (const auto& w : vertices[i])
+        {
+            INode* bone = palette.at(w.at("bone").get<std::string>());
+            float weight = w.at("weight").get<float>();
+            nodes.Append(1, &bone);
+            weights.Append(1, &weight);
+        }
+        Require(importer->AddWeights(node, static_cast<int>(i), nodes, weights), "写入顶点权重失败。");
+        if (dq)
+        {
+            float blend = Number(data.at("dq").at(i));
+            Require(blend >= 0 && blend <= 1, "双四元数混合权重超出范围。");
+            context->SetDQBlendWeight(static_cast<int>(i), blend);
+        }
+    }
+    node->NotifyDependents(FOREVER, PART_ALL, REFMSG_CHANGE);
+}
+}
+
+Json WyBlenderSelection(Json& state)
+{
+    MainThread();
+    state = {{"epoch", selectionEpoch}, {"nodes", Json::object()}};
+    Json rows = Json::array();
+    auto* core = GetCOREInterface();
+    for (int i = 0; i < core->GetSelNodeCount(); ++i)
+    {
+        auto* node = core->GetSelNode(i);
+        auto* object = node->EvalWorldState(ReferenceTime).obj;
+        if (!object || object->SuperClassID() != GEOMOBJECT_CLASS_ID || node->GetBoneNodeOnOff() ||
+            node->GetObjectRef()->FindBaseObject()->ClassID() == BONE_OBJ_CLASSID) continue;
+        try
+        {
+            auto row = BlenderRow(node);
+            state["nodes"][row.at("id").get<std::string>()] = BlenderStamp(node, row);
+            rows.push_back(std::move(row));
+        }
+        catch (const std::exception& e) { Fail(Utf8(node->GetName()) + "：" + e.what()); }
+    }
+    Require(!rows.empty(), "请先在 Max 视口中选中要发送的网格。");
+    return rows;
+}
+
+void WyReceiveBlenderMeshes(Json& state, const Json& rows)
+{
+    MainThread();
+    Require(state.at("epoch") == selectionEpoch, "Max 已切换场景，请从当前场景重新发送。");
+    Require(rows.is_array() && !rows.empty(), "Blender 没有返回网格。");
+    auto next = state;
+    SceneBatch batch;
+    std::set<std::string> seen;
+    for (const auto& row : rows)
+    {
+        auto id = row.at("id").get<std::string>();
+        Require(state.at("nodes").contains(id) && seen.insert(id).second, "返回了重复或不属于此次发送的对象。");
+        const auto& stamp = state.at("nodes").at(id);
+        const auto& key = stamp.at(0);
+        try
+        {
+            auto* node = GetCOREInterface()->GetINodeByHandle(key.at("handle").get<ULONG>());
+            Require(node && node->GetParentNode() && Animatable::GetHandleByAnim(node) == key.at("anim"),
+                    "原 Max 节点已删除或替换，请从 Max 重新发送目标模型。");
+            Require(node->GetParentNode()->GetHandle() == key.at("parent").get<ULONG>() &&
+                    Utf8(node->GetName()) == key.at("name").get_ref<const std::string&>(),
+                    "Max 中的节点名称或父级已改变，请核对目标后重新发送。");
+            auto live = BlenderRow(node);
+            auto current = BlenderStamp(node, live);
+            Require(current.at(0).at("modifiers") == key.at("modifiers"),
+                    "Max 中的修改器已添加、移除或替换，请核对堆栈后重新发送。");
+            Require(current.at(1) == stamp.at(1), "Max 中的网格、变换、材质或蒙皮数据已改变，请核对后重新发送。");
+            ApplyBlenderRow(node, row.at("data"), live);
+            next["nodes"][id] = BlenderStamp(node, BlenderRow(node));
+        }
+        catch (const std::exception& e) { Fail(key.at("name").get<std::string>() + "：" + e.what()); }
+    }
+    batch.Accept(L"从 Blender 接收选中模型");
+    state = std::move(next);
 }

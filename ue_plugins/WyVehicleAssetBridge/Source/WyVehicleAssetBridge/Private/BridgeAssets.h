@@ -71,3 +71,20 @@ inline FString WyVehiclePartBase(const FString& Name)
             return Name;
     return Name.Left(Separator);
 }
+
+inline bool WyIsHubBase(const FString& Base)
+{
+    return Base == TEXT("Hub") || Base == TEXT("HubF") || Base == TEXT("HubB");
+}
+
+inline bool WyIsTireBase(const FString& Base)
+{
+    return Base == TEXT("Tire") || Base == TEXT("TireF") || Base == TEXT("TireB");
+}
+
+inline bool WyIsStaticWheelPart(const FString& Name)
+{
+    const FString Base = WyVehiclePartBase(Name);
+    return Base.Len() != Name.Len() ? WyIsHubBase(Base) || WyIsTireBase(Base)
+                                    : Base == TEXT("BrakeB") || Base == TEXT("BrakeR") || Base == TEXT("BrakeF");
+}

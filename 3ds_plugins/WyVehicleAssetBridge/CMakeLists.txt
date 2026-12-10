@@ -31,7 +31,7 @@ foreach(sdk_library core maxutil gup)
 endforeach()
 
 add_library(WyVehicleAssetBridge SHARED Source/WyVehicleAssetBridge.cpp
-    Source/MaxPanel.cpp Source/MaxTask.cpp Source/MaxScene.cpp Source/MaxSceneExplorer.cpp Source/MaxSceneChanges.cpp
+    Source/MaxPanel.cpp Source/MaxBlender.cpp Source/MaxTask.cpp Source/MaxScene.cpp Source/MaxSceneExplorer.cpp Source/MaxSceneChanges.cpp
     Source/MaxColliderPreview.cpp Source/MaxConnectionBar.cpp Source/MaxConnectionBar.rc
     Source/BridgeClient.cpp Source/BridgeCompare.cpp)
 # 3ds Max 2025 uses C++20 (Autodesk CY24 / 2025 VFX platform alignment).
@@ -53,7 +53,8 @@ target_link_libraries(WyVehicleAssetBridge PRIVATE
     "${MAX_SDK_LIBRARY_DIR}/IGame.lib"
     "${MAX_SDK_LIBRARY_DIR}/Maxscrpt.lib"
     "${MAX_SDK_LIBRARY_DIR}/MenuMan.lib"
-    ws2_32 bcrypt comctl32 comdlg32 ole32 shell32
+    "${MAX_SDK_LIBRARY_DIR}/poly.lib"
+    ws2_32 bcrypt comctl32 comdlg32 ole32 shell32 shlwapi
 )
 set_target_properties(WyVehicleAssetBridge PROPERTIES
     PREFIX ""
@@ -64,4 +65,5 @@ set_target_properties(WyVehicleAssetBridge PROPERTIES
 
 # Install into the package staging directory supplied by the root build script.
 install(TARGETS WyVehicleAssetBridge RUNTIME DESTINATION Contents/Win64)
+install(FILES Source/VehicleBlender.py DESTINATION Contents/Win64)
 install(FILES PackageContents.xml DESTINATION .)

@@ -27,6 +27,8 @@ nlohmann::json WyRunSceneCall(const std::function<nlohmann::json()> &call,
 // Positions are vehicle-space centimetres in UE axes; UVs use UE V.
 nlohmann::json WyReadScene();
 nlohmann::json WyReadSceneContext();
+// Validate each export scope offline, releasing its geometry before checking the next one.
+nlohmann::json WyPreflightScene();
 nlohmann::json WyReadScene(const WySceneCall &onMain);
 nlohmann::json WyReadScene(const WySceneCall &onMain, bool includeOutlineNodes);
 // A null filter reads every scope. An empty filter reads only the scene index.
@@ -47,6 +49,9 @@ class WySceneMaterialWatch
 };
 // These selection keys belong to the current Max scene and never go on the wire.
 void WyInvalidateSceneSelectionKeys();
+// Blender edits the selected nodes' local rest meshes. State stays in the originating Max process.
+nlohmann::json WyBlenderSelection(nlohmann::json& state);
+void WyReceiveBlenderMeshes(nlohmann::json& state, const nlohmann::json& rows);
 void WySelectSceneNode(const nlohmann::json &key);
 void WyRevealSelectionInExplorers();
 void WyWriteScene(const nlohmann::json &items);

@@ -37,7 +37,7 @@ bool ExecutePython(const std::wstring& code)
         && static_cast<int>(result.type) == TYPE_INT && result.i == 1;
 }
 
-bool LoadBarModule()
+bool LoadPythonModule(int resourceId, const wchar_t* moduleName)
 {
     // PySide6 and qtmax ship with Max 2025. Embed the UI in the GUP so that
     // running it requires neither an external script path nor a second Qt SDK.
@@ -45,7 +45,7 @@ bool LoadBarModule()
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             BarProperty, &module))
         return false;
-    HRSRC resource = FindResourceW(module, MAKEINTRESOURCEW(19761), RT_RCDATA);
+    HRSRC resource = FindResourceW(module, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
     if (!resource) return false;
     const auto* bytes = static_cast<const char*>(LockResource(LoadResource(module, resource)));
     const int size = static_cast<int>(SizeofResource(module, resource));
@@ -54,7 +54,7 @@ bool LoadBarModule()
     std::wstring source(count, L'\0');
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, size, source.data(), count))
         return false;
-    const auto name = Quote(ModuleName, L'\'');
+    const auto name = Quote(moduleName, L'\'');
     return ExecutePython(L"import sys as _wy_sys, types as _wy_types\n"
                          L"_wy_module = _wy_types.ModuleType(" + name + L")\n"
                          L"exec(" + Quote(source, L'\'') + L", _wy_module.__dict__)\n"
@@ -72,7 +72,7 @@ void WyUpdateConnectionBar(WyConnectionState state, HWND serviceWindow)
     if (GetTickCount64() < RetryAt) return;
     Host = serviceWindow;
     RetryAt = GetTickCount64() + 2000;
-    if (!ModuleLoaded) ModuleLoaded = LoadBarModule();
+    if (!ModuleLoaded) ModuleLoaded = LoadPythonModule(19761, ModuleName);
     if (!ModuleLoaded) return;
     const auto call = L"__import__(" + Quote(ModuleName, L'\'') + L").update("
         + std::to_wstring(static_cast<int>(state)) + L", "
@@ -93,4 +93,22 @@ void WyRemoveConnectionBar()
     Host = nullptr;
     ModuleLoaded = false;
     RetryAt = 0;
+}
+
+bool WyShowAutoSkin()
+{
+    return LoadPythonModule(19762, L"_wy_vehicle_auto_skin") &&
+           ExecutePython(L"__import__('_wy_vehicle_auto_skin').show()");
+}
+
+bool WyCreateStandardMaterial()
+{
+    return LoadPythonModule(19763, L"_wy_vehicle_standards") &&
+           ExecutePython(L"__import__('_wy_vehicle_standards').show_material()");
+}
+
+bool WyShowPreflight(const std::wstring& nativeReport)
+{
+    return LoadPythonModule(19763, L"_wy_vehicle_standards") &&
+           ExecutePython(L"__import__('_wy_vehicle_standards').show_preflight(" + Quote(nativeReport, L'\'') + L")");
 }

@@ -1,2 +1,4 @@
 #include <winres.h>
 19761 RCDATA "MaxConnectionBar.py"
+19762 RCDATA "VehicleAutoSkin.py"
+19763 RCDATA "VehicleStandards.py"

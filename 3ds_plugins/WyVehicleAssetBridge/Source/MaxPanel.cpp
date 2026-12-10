@@ -5,6 +5,7 @@
 #define NOMINMAX
 #endif
 #include "MaxPanel.h"
+#include "MaxBlender.h"
 #include "MaxConnectionBar.h"
 #include "MaxTask.h"
 #include "BridgeClient.h"
@@ -85,6 +86,10 @@ enum Control : int
     BatchToMax,
     ProjectPath,
     DisconnectButton,
+    AutoSkin,
+    CreateMaterial,
+    Preflight,
+    SendBlender,
     ColliderMode = 3101,
     ColliderHeight,
     ColliderGenerate,
@@ -367,6 +372,7 @@ Panel::~Panel()
 }
 void Panel::Destroy()
 {
+    WyCloseBlenderLinks();
     client_.PauseConnection();
     if (serviceWindow_)
     {
@@ -518,6 +524,7 @@ void Panel::ServiceTick()
         ShowDisconnected();
     if (busy_ || polling_ || openingSession_)
         return;
+    if (auto status = WyPollBlender(); !status.empty()) SetStatus(status);
     if (reconnectPending_)
     {
         reconnectPending_ = false;
@@ -691,9 +698,11 @@ void Panel::Show()
     }
     if (!window_)
     {
+        const HWND owner = GetCOREInterface()->GetMAXHWnd();
+        dpi_ = GetDpiForWindow(owner);
         window_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT, PanelClass, L"望月载具工具",
-                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1120, 780,
-                                  GetCOREInterface()->GetMAXHWnd(), nullptr, Module, this);
+                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
+                                  std::max(1120, Scale(640)), std::max(780, Scale(550)), owner, nullptr, Module, this);
         if (!window_)
             throw std::runtime_error("Cannot create the native vehicle bridge panel.");
         GetCOREInterface()->RegisterDlgWnd(window_);
@@ -768,7 +777,11 @@ void Panel::CreateControls()
     variant_ = ControlWindow(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, VehicleVariant, nullptr, WS_EX_CLIENTEDGE);
     ControlWindow(L"BUTTON", L"应用并比对", WS_TABSTOP | BS_OWNERDRAW, ApplyFields);
     target_ = ControlWindow(L"STATIC", L"", SS_OWNERDRAW, TargetPath);
+    ControlWindow(L"BUTTON", L"自动蒙皮", WS_TABSTOP | BS_OWNERDRAW, AutoSkin);
     ControlWindow(L"BUTTON", L"重新比对", WS_TABSTOP | BS_OWNERDRAW, RefreshButton);
+    ControlWindow(L"BUTTON", L"创建标准材质", WS_TABSTOP | BS_OWNERDRAW, CreateMaterial);
+    ControlWindow(L"BUTTON", L"导入 UE 前检查", WS_TABSTOP | BS_OWNERDRAW, Preflight);
+    ControlWindow(L"BUTTON", L"发送到 Blender", WS_TABSTOP | BS_OWNERDRAW, SendBlender);
     ControlWindow(L"BUTTON", L"首次创建资源", WS_TABSTOP | BS_OWNERDRAW, CreateAll);
     search_ = ControlWindow(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, Search, nullptr, WS_EX_CLIENTEDGE);
     SendMessageW(search_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"搜索节点或资源"));
@@ -819,6 +832,10 @@ void Panel::CreateControls()
     HMENU bar = CreateMenu(), collision = CreatePopupMenu();
     AppendMenuW(collision, MF_STRING, BuildCollider, L"构建 BodyCollider");
     AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(collision), L"碰撞");
+    const HMENU materials = CreatePopupMenu();
+    AppendMenuW(materials, MF_STRING, CreateMaterial, L"创建标准多维子材质…");
+    AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(materials), L"材质");
+    AppendMenuW(bar, MF_STRING, Preflight, L"导入 UE 前检查");
     SetMenu(window_, bar);
     UpdateConnectionHeader();
     EnableControls();
@@ -925,6 +942,7 @@ bool Panel::DrawFormControl(const DRAWITEMSTRUCT& item) const
     }
     const bool button = item.CtlType == ODT_BUTTON &&
                         (item.CtlID == Reconnect || item.CtlID == DisconnectButton || item.CtlID == ApplyFields || item.CtlID == RefreshButton ||
+                         item.CtlID == AutoSkin || item.CtlID == CreateMaterial || item.CtlID == Preflight || item.CtlID == SendBlender ||
                          item.CtlID == CreateAll || item.CtlID == ColliderCancel || item.CtlID == ColliderGenerate ||
                          item.CtlID == ColliderAdvanced);
     const bool label = item.CtlType == ODT_STATIC &&
@@ -1000,17 +1018,31 @@ void Panel::Layout()
     move(ApplyFields, w - p - applyWidth, y + Scale(24), applyWidth, line);
     move(TargetPath, p, y + Scale(58), w - p * 2, Scale(39));
     const int controlsY = y + Scale(107);
-    move(Search, p, controlsY, std::max(Scale(140), w - Scale(540)), line);
-    move(Filter, std::max(Scale(170), w - Scale(512)), controlsY, Scale(140), Scale(220));
-    move(RefreshButton, w - p - Scale(225), controlsY, Scale(100), line);
-    move(CreateAll, w - p - Scale(116), controlsY, Scale(116), line);
-    const int top = controlsY + line + gap, bottom = h - p - Scale(42), contentHeight = std::max(Scale(100), bottom - top);
+    const int buttonWidth = Scale(88), toolWidth = Scale(112), filterWidth = Scale(140);
+    const int actionsWidth = 2 * buttonWidth + 3 * toolWidth + 4 * gap;
+    const int createSpace = empty_ ? applyWidth + gap : 0;
+    const bool wrapActions = w - 2 * p < Scale(130) + filterWidth + 2 * gap + actionsWidth + createSpace;
+    const int actionsY = wrapActions ? controlsY + line + gap : controlsY;
+    const int actionsX = w - p - actionsWidth - (wrapActions ? 0 : createSpace);
+    const int createX = w - p - applyWidth;
+    const int filterX = (wrapActions ? w - p - createSpace : actionsX - gap) - filterWidth;
+    move(Search, p, controlsY, filterX - gap - p, line);
+    move(Filter, filterX, controlsY, filterWidth, Scale(220));
+    const int refreshX = actionsX + buttonWidth + gap, materialX = refreshX + buttonWidth + gap;
+    move(AutoSkin, actionsX, actionsY, buttonWidth, line);
+    move(RefreshButton, refreshX, actionsY, buttonWidth, line);
+    move(CreateMaterial, materialX, actionsY, toolWidth, line);
+    move(Preflight, materialX + toolWidth + gap, actionsY, toolWidth, line);
+    move(SendBlender, materialX + 2 * (toolWidth + gap), actionsY, toolWidth, line);
+    move(CreateAll, createX, controlsY, applyWidth, line);
+    const int top = actionsY + line + gap, bottom = h - p - Scale(42), contentHeight = std::max(1, bottom - top);
     const bool stacked = w < Scale(1030);
     const int detailWidth = stacked ? 0 : std::clamp(w / 3, Scale(260), Scale(340));
     const int listWidth = w - p * 2 - (stacked ? 0 : detailWidth + gap);
-    move(Outline, p, top, listWidth, stacked ? std::max(Scale(100), contentHeight - Scale(130) - gap) : contentHeight);
-    move(Details, stacked ? p : w - p - detailWidth, stacked ? bottom - Scale(130) : top, stacked ? w - p * 2 : detailWidth,
-         stacked ? Scale(130) : contentHeight);
+    const int detailHeight = stacked ? std::min(Scale(130), contentHeight / 3) : contentHeight;
+    move(Outline, p, top, listWidth, stacked ? contentHeight - detailHeight - gap : contentHeight);
+    move(Details, stacked ? p : w - p - detailWidth, stacked ? bottom - detailHeight : top,
+         stacked ? w - p * 2 : detailWidth, detailHeight);
     move(Footer, p, h - p - Scale(33), w - p * 2, Scale(33));
     if (list_)
     {
@@ -1203,7 +1235,8 @@ void Panel::EnableControls()
         return;
     EnableWindow(GetDlgItem(window_, Reconnect), !busy_ && !openingSession_);
     EnableWindow(GetDlgItem(window_, DisconnectButton), connected_);
-    EnableWindow(GetDlgItem(window_, RefreshButton), !busy_);
+    for (int id : {AutoSkin, RefreshButton, CreateMaterial, Preflight, SendBlender})
+        EnableWindow(GetDlgItem(window_, id), !busy_);
     EnableWindow(GetDlgItem(window_, ApplyFields), !busy_ && metadataDraft_);
     EnableWindow(GetDlgItem(window_, CreateAll), !busy_ && connected_ && empty_);
     ShowWindow(GetDlgItem(window_, CreateAll), empty_ ? SW_SHOW : SW_HIDE);
@@ -1214,6 +1247,8 @@ void Panel::EnableControls()
     if (menu)
     {
         EnableMenuItem(menu, BuildCollider, MF_BYCOMMAND | ((!busy_ && connected_) ? MF_ENABLED : MF_GRAYED));
+        for (int id : {CreateMaterial, Preflight})
+            EnableMenuItem(menu, id, MF_BYCOMMAND | (busy_ ? MF_GRAYED : MF_ENABLED));
         DrawMenuBar(window_);
     }
     if (list_)
@@ -2668,6 +2703,34 @@ LRESULT CALLBACK Panel::WindowProc(HWND window, UINT message, WPARAM wParam, LPA
             if (id == BuildCollider)
             {
                 panel->OpenColliderDialog();
+                return 0;
+            }
+            if (id == CreateMaterial && event == BN_CLICKED && !panel->busy_)
+            {
+                if (!WyCreateStandardMaterial())
+                    throw std::runtime_error("创建标准材质失败，请查看 MAXScript 侦听器。");
+                return 0;
+            }
+            if (id == SendBlender && event == BN_CLICKED && !panel->busy_)
+            {
+                if (WySendToBlender(panel->DialogOwner(), Module))
+                    panel->SetStatus(L"已发送选中模型。在新 Blender 窗口编辑后，点击视图顶部的「送回 Max」。");
+                return 0;
+            }
+            if (id == Preflight && event == BN_CLICKED && !panel->busy_)
+            {
+                panel->SetStatus(L"正在逐件检查第 0 帧的网格、蒙皮与材质…");
+                UpdateWindow(panel->window_);
+                const auto report = WyPreflightScene();
+                panel->SetStatus(L"已完成导入前检查。");
+                if (!WyShowPreflight(Wide(report.dump())))
+                    throw std::runtime_error("显示检查报告失败，请查看 MAXScript 侦听器。");
+                return 0;
+            }
+            if (id == AutoSkin && event == BN_CLICKED && !panel->busy_)
+            {
+                if (!WyShowAutoSkin())
+                    throw std::runtime_error("自动蒙皮工具执行失败，请查看 MAXScript 侦听器。");
                 return 0;
             }
             if (!panel->loading_ && (((id == VehicleName || id == VehicleVariant) && event == EN_CHANGE) ||

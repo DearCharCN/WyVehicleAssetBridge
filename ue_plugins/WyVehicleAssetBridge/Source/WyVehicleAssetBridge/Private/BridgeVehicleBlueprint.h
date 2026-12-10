@@ -9,7 +9,19 @@ class UStaticMesh;
 
 enum class EWyWheelPart { Hub, Tire, Brake };
 
-const TCHAR* WyWheelMeshPartName(EWyWheelPart Part, bool bFront);
+struct FWyWheelMeshNames
+{
+    const TCHAR* Preferred;
+    const TCHAR* Fallback;
+};
+FWyWheelMeshNames WyWheelMeshNames(EWyWheelPart Part, bool bFront);
+
+struct FWyAxleMeshes
+{
+    UStaticMesh* Hub;
+    UStaticMesh* Tire;
+    UStaticMesh* Brake;
+};
 UStaticMesh* WyFindWheelPartAsset(const UBlueprint* Blueprint, const USkeletalMesh* BodyMesh,
                                   EWyWheelPart Part, int32 WheelIndex, FText& Reason);
 bool WyIsVehicleBlueprint(const UBlueprint* Blueprint);
@@ -18,5 +30,5 @@ bool WyAddWheelPart(UBlueprint* Blueprint, EWyWheelPart Part, int32 WheelIndex, 
 
 UClass* WyResolveVehicleParent(FString& Error);
 bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, USkeletalMesh* Mesh,
-                              UAnimBlueprint* Anim, UStaticMesh* Hub, UStaticMesh* Tire, UStaticMesh* FrontBrake,
-                              UStaticMesh* RearBrake, UBlueprint*& OutBlueprint, FString& Error);
+                              UAnimBlueprint* Anim, const FWyAxleMeshes& Front, const FWyAxleMeshes& Rear,
+                              UBlueprint*& OutBlueprint, FString& Error);

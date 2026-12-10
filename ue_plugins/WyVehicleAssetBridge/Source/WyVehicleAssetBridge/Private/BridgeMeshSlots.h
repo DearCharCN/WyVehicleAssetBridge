@@ -58,7 +58,7 @@ FWyMeshSlotView WyMeshSlotView(UObject* Object, int32 Lod, const FMeshDescriptio
 FString WyMaxMaterialSlotName(FName Display, const FString& AssetPackage, const FString& VehicleBase, const FString& VehicleName);
 bool WyBakeSkeletalSectionOverrides(FMeshDescription& Description, const FWyMeshSlotView& View, FString& Why);
 
-// Preserve declared unused IDs; resolve faces from current editor section assignments.
+// Resolve faces from current editor section assignments and export only their local IDs.
 class FWyReadSlotScope
 {
 public:
@@ -70,7 +70,7 @@ private:
     const FWyMeshSlotView& View;
     TMap<int32, int32> LocalToGlobal;
     TMap<int32, int32> GlobalToLocal;
-    TSet<int32> EditorSlots;
+    TSet<int32> EditorSlots, UsedIds;
     bool Managed = false;
     int32 NextFree = 0;
 };
