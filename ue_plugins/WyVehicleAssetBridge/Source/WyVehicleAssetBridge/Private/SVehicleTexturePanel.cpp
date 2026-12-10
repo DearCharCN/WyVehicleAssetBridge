@@ -25,6 +25,7 @@
 namespace WyVehicleTexturePanel
 {
     const FName TextureTabId(TEXT("WyVehicleAssetBridge.TextureAssignments"));
+    const FName TrafficTabId(TEXT("WyVehicleAssetBridge.TrafficAssets"));
     const FName MaterialColumn(TEXT("Material"));
     const FName ParameterColumn(TEXT("Parameter"));
     const FName TextureColumn(TEXT("Texture"));
@@ -110,10 +111,19 @@ void SWyVehicleTexturePanel::Construct(const FArguments& InArgs)
         + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left).Padding(8, 6, 8, 0)
         [
             SNew(SSegmentedControl<FName>).Value(TextureTabId)
+            .OnValueChanged_Lambda([this](FName Tab) {
+                bTrafficPage = Tab == TrafficTabId;
+                UpdateFromBrowser(true);
+            })
             + SSegmentedControl<FName>::Slot(TextureTabId).Text(LOCTEXT("Tab", "贴图赋值到材质"))
+            + SSegmentedControl<FName>::Slot(TrafficTabId).Text(LOCTEXT("TrafficTab", "交通资产"))
         ]
         + SVerticalBox::Slot().FillHeight(1)
-        [ BuildTexturePage() ]
+        [
+            SNew(SWidgetSwitcher).WidgetIndex_Lambda([this] { return bTrafficPage ? 1 : 0; })
+            + SWidgetSwitcher::Slot()[ BuildTexturePage() ]
+            + SWidgetSwitcher::Slot()[ BuildTrafficPage() ]
+        ]
     ];
     UpdateFromBrowser(true);
 }
@@ -181,6 +191,10 @@ void SWyVehicleTexturePanel::Tick(const FGeometry& AllottedGeometry, double Curr
     {
         NextFolderCheckTime = CurrentTime + .3;
         UpdateFromBrowser(false);
+        if (bTrafficPage)
+        {
+            RefreshTrafficButtons();
+        }
     }
 }
 
@@ -200,6 +214,14 @@ void SWyVehicleTexturePanel::UpdateFromBrowser(bool bForceRefresh)
         return;
     }
     VehicleRoot = Root;
+    if (bTrafficPage)
+    {
+        TrafficPaths = {};
+        WyGetTrafficPaths(Root, TrafficPaths);
+        TrafficResult = FText::GetEmpty();
+        RefreshTrafficButtons();
+        return;
+    }
     List->ClearSelection();
     Rows.Reset();
     ApplyError = FText::GetEmpty();

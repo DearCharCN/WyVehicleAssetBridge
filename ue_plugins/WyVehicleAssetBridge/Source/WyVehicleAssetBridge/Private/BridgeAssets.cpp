@@ -3072,12 +3072,7 @@ JObject Write(const JObject &R, const FVehicle &V)
     }
     Progress.EnterProgressFrame(0.5f, LOCTEXT("RegisterAssets", "登记资源与撤销记录"));
     for (auto *O : Created)
-    {
-        O->MarkPackageDirty();
-        FAssetRegistryModule::AssetCreated(O);
-        if (GUndo)
-            GUndo->StoreUndo(O, MakeUnique<FCreatedAssetChange>(O, false));
-    }
+        WyRegisterCreatedAsset(O, false);
     auto Result = MakeShared<FJsonObject>();
     Result->SetBoolField(TEXT("ok"), true);
     JArray TouchedPackages;
@@ -3090,6 +3085,14 @@ JObject Write(const JObject &R, const FVehicle &V)
     return Result;
 }
 } // namespace WyAssets
+
+void WyRegisterCreatedAsset(UObject* Asset, bool bWasPackageDirty)
+{
+    Asset->MarkPackageDirty();
+    FAssetRegistryModule::AssetCreated(Asset);
+    if (GUndo)
+        GUndo->StoreUndo(Asset, MakeUnique<WyAssets::FCreatedAssetChange>(Asset, bWasPackageDirty));
+}
 
 FString WyVehicleRootForFolder(const FString& Folder)
 {
