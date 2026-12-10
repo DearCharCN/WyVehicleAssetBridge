@@ -290,9 +290,15 @@ int32 FWyReadSlotScope::ReadFace(FTriangleID Triangle, FPolygonGroupID Group, in
     if (!Global || !View.Slots.IsValidIndex(*Global))
         return Original >= 0 ? Original : 0;
     if (const auto* Old = LocalToGlobal.Find(Original); Old && *Old == *Global)
+    {
+        UsedIds.Add(Original);
         return Original;
+    }
     if (const auto* Existing = GlobalToLocal.Find(*Global))
+    {
+        UsedIds.Add(*Existing);
         return *Existing;
+    }
     int32 Local = *Global;
     if (LocalToGlobal.Contains(Local))
     {
@@ -301,6 +307,7 @@ int32 FWyReadSlotScope::ReadFace(FTriangleID Triangle, FPolygonGroupID Group, in
     }
     LocalToGlobal.Add(Local, *Global);
     GlobalToLocal.Add(*Global, Local);
+    UsedIds.Add(Local);
     if (Managed) EditorSlots.Add(Local);
     return Local;
 }
@@ -320,8 +327,7 @@ FString WyMaxMaterialSlotName(FName Display, const FString& AssetPackage, const 
 TArray<TSharedPtr<FJsonValue>> FWyReadSlotScope::ToJson(const FString& VehicleBase, const FString& VehicleName) const
 {
     TArray<TSharedPtr<FJsonValue>> Result;
-    TArray<int32> Keys;
-    LocalToGlobal.GetKeys(Keys);
+    TArray<int32> Keys = UsedIds.Array();
     Keys.Sort();
     for (int32 Local : Keys)
     {

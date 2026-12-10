@@ -149,14 +149,12 @@ TOptional<EWyWheelPart> WheelPartFromMesh(const UStaticMesh* Mesh)
     if (Name.Equals(TEXT("BrakeF"), ESearchCase::IgnoreCase) || Name.Equals(TEXT("BrakeR"), ESearchCase::IgnoreCase) ||
         Name.Equals(TEXT("BrakeB"), ESearchCase::IgnoreCase))
         return EWyWheelPart::Brake;
-    const bool bHub = Name.Len() == 8 && Name.StartsWith(TEXT("Hub_"));
-    const bool bTire = Name.Len() == 9 && Name.StartsWith(TEXT("Tire_"));
-    if (!bHub && !bTire)
+    const FString Base = WyVehiclePartBase(Name);
+    if (Base.Len() == Name.Len())
         return {};
-    for (int32 I = Name.Len() - 4; I < Name.Len(); ++I)
-        if (!FChar::IsDigit(Name[I]))
-            return {};
-    return bHub ? EWyWheelPart::Hub : EWyWheelPart::Tire;
+    if (WyIsHubBase(Base)) return EWyWheelPart::Hub;
+    if (WyIsTireBase(Base)) return EWyWheelPart::Tire;
+    return {};
 }
 
 bool OccupiesWheelSlot(const UStaticMeshComponent* Visual, FName Name, FName Socket, EWyWheelPart Part, const FWyWheelBinding& Wheel)
@@ -171,9 +169,8 @@ bool OccupiesWheelSlot(const UStaticMeshComponent* Visual, FName Name, FName Soc
             return true;
     }
     // The standard variable name still identifies an unassigned or custom mesh.
-    const TCHAR* StandardName = WyWheelMeshPartName(Part, Wheel.bFront);
-    const bool bRearBrake = Part == EWyWheelPart::Brake && !Wheel.bFront;
-    return Name == WheelComponentName(StandardName, Wheel) || (bRearBrake && Name == WheelComponentName(TEXT("BrakeB"), Wheel));
+    const auto Names = WyWheelMeshNames(Part, Wheel.bFront);
+    return Name == WheelComponentName(Names.Preferred, Wheel) || (Names.Fallback && Name == WheelComponentName(Names.Fallback, Wheel));
 }
 
 bool HasWheelComponent(UBlueprintGeneratedClass* Class, const APawn* CDO, const USkeletalMeshComponent* Body,
@@ -240,7 +237,7 @@ bool MeasureTire(UStaticMesh* Tire, float& RadiusMeters, float& WidthMeters, FSt
     const FMeshDescription* Source = Tire ? Tire->GetMeshDescription(0) : nullptr;
     if (!Source || Source->Triangles().Num() == 0)
     {
-        Error = TEXT("Tire_0000 缺少 LOD0 源三角网格，无法测量轮胎。");
+        Error = FString::Printf(TEXT("%s 缺少 LOD0 源三角网格，无法测量轮胎。"), *GetNameSafe(Tire));
         return false;
     }
     const auto Positions = Source->GetVertexPositions();
@@ -260,7 +257,7 @@ bool MeasureTire(UStaticMesh* Tire, float& RadiusMeters, float& WidthMeters, FSt
     RadiusMeters = static_cast<float>(FMath::Sqrt(RadiusSquared) * .01);
     if (!FMath::IsFinite(WidthMeters) || !FMath::IsFinite(RadiusMeters) || WidthMeters <= 0 || RadiusMeters <= 0)
     {
-        Error = TEXT("Tire_0000 的轮胎半径或宽度无效，请检查 LOD0 的尺寸和轮轴方向（UE 的 Y 轴）。");
+        Error = FString::Printf(TEXT("%s 的轮胎半径或宽度无效，请检查 LOD0 的尺寸和轮轴方向（UE 的 Y 轴）。"), *GetNameSafe(Tire));
         return false;
     }
     return true;
@@ -313,11 +310,11 @@ UClass* WyResolveVehicleParent(FString& Error)
 }
 
 bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, USkeletalMesh* Mesh,
-                              UAnimBlueprint* Anim, UStaticMesh* Hub, UStaticMesh* Tire, UStaticMesh* FrontBrake,
-                              UStaticMesh* RearBrake, UBlueprint*& OutBlueprint, FString& Error)
+                              UAnimBlueprint* Anim, const FWyAxleMeshes& Front, const FWyAxleMeshes& Rear,
+                              UBlueprint*& OutBlueprint, FString& Error)
 {
     OutBlueprint = nullptr;
-    if (!Outer || !ParentClass || !Mesh || !Hub || !Tire ||
+    if (!Outer || !ParentClass || !Mesh || !Front.Hub || !Rear.Hub || !Front.Tire || !Rear.Tire ||
         !Anim || !Anim->GeneratedClass || !Mesh->GetSkeleton() || Anim->TargetSkeleton != Mesh->GetSkeleton())
     {
         Error = TEXT("车辆蓝图需要已生成的车身、轮毂、胎皮和使用同一骨骼的动画蓝图。");
@@ -331,8 +328,9 @@ bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, 
                 Error = FString::Printf(TEXT("车身骨骼缺少蓝图所需的挂点 %s。"), Bone);
                 return false;
             }
-    float RadiusMeters, WidthMeters;
-    if (!MeasureTire(Tire, RadiusMeters, WidthMeters, Error))
+    float RadiusMeters[2], WidthMeters[2];
+    if (!MeasureTire(Front.Tire, RadiusMeters[0], WidthMeters[0], Error) ||
+        !MeasureTire(Rear.Tire, RadiusMeters[1], WidthMeters[1], Error))
         return false;
 
     OutBlueprint = FKismetEditorUtilities::CreateBlueprint(ParentClass, Outer, Name, BPTYPE_Normal);
@@ -359,10 +357,10 @@ bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, 
     }
     for (const FWyWheelBinding& Wheel : WyVehicleWheels)
     {
-        UStaticMesh* Brake = Wheel.bFront ? FrontBrake : RearBrake;
-        if (!AddWheelComponent(SCS, Defaults.Mesh, Hub, EWyWheelPart::Hub, Wheel, Error) ||
-            !AddWheelComponent(SCS, Defaults.Mesh, Tire, EWyWheelPart::Tire, Wheel, Error) ||
-            (Brake && !AddWheelComponent(SCS, Defaults.Mesh, Brake, EWyWheelPart::Brake, Wheel, Error)))
+        const auto& Axle = Wheel.bFront ? Front : Rear;
+        if (!AddWheelComponent(SCS, Defaults.Mesh, Axle.Hub, EWyWheelPart::Hub, Wheel, Error) ||
+            !AddWheelComponent(SCS, Defaults.Mesh, Axle.Tire, EWyWheelPart::Tire, Wheel, Error) ||
+            (Axle.Brake && !AddWheelComponent(SCS, Defaults.Mesh, Axle.Brake, EWyWheelPart::Brake, Wheel, Error)))
             return false;
     }
 
@@ -391,11 +389,12 @@ bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, 
         Defaults.Wheel[I]->Modify();
         Defaults.BoneName->SetPropertyValue_InContainer(Defaults.Wheel[I], FName(WyVehicleWheels[I].WheelBone));
     }
-    for (UObject* Options : Defaults.Options)
+    for (int32 I = 0; I < UE_ARRAY_COUNT(Defaults.Options); ++I)
     {
+        UObject* Options = Defaults.Options[I];
         Options->Modify();
-        Defaults.Radius->SetPropertyValue_InContainer(Options, RadiusMeters);
-        Defaults.Width->SetPropertyValue_InContainer(Options, WidthMeters);
+        Defaults.Radius->SetPropertyValue_InContainer(Options, RadiusMeters[I]);
+        Defaults.Width->SetPropertyValue_InContainer(Options, WidthMeters[I]);
     }
     // A freshly spawned pawn only copies inherited native properties listed by the generated class.
     // The last compile built that list before AutoPossessAI was changed on its CDO.

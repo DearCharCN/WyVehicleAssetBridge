@@ -389,7 +389,7 @@ TSharedPtr<FJsonObject> WyBuildVehicleHulls(const TSharedPtr<FJsonObject> &Reque
             return HullError(TEXT("上下分层需要有效的数值切面高度（splitZ）。"));
         Cut = Split;
     }
-    static const TSet<FString> ExcludedParts = {TEXT("Tire"), TEXT("Hub"), TEXT("Brake"), TEXT("BrakeF"),
+    static const TSet<FString> ExcludedBrakes = {TEXT("Brake"), TEXT("BrakeF"),
         TEXT("BrakeR"), TEXT("BrakeB")};
     FJsonValues Parts;
     for (const auto &Value : *Items)
@@ -409,7 +409,8 @@ TSharedPtr<FJsonObject> WyBuildVehicleHulls(const TSharedPtr<FJsonObject> &Reque
         FString PartName = Name;
         PartName.RemoveFromStart(TEXT("LOD0_"));
         PartName = WyVehiclePartBase(PartName);
-        if (PartName.StartsWith(TEXT("Mirror"), ESearchCase::CaseSensitive) || ExcludedParts.Contains(PartName))
+        if (PartName.StartsWith(TEXT("Mirror"), ESearchCase::CaseSensitive) || WyIsHubBase(PartName) ||
+            WyIsTireBase(PartName) || ExcludedBrakes.Contains(PartName))
             continue;
         const TSharedPtr<FJsonObject> *Data = nullptr;
         const FJsonValues *Positions = nullptr, *Triangles = nullptr;

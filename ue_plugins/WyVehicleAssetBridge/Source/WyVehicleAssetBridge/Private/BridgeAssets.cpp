@@ -1353,18 +1353,14 @@ class FPhysicsRead
 
 bool IsVehicleMeshPart(const FString &Name, bool Skeletal)
 {
-    // Tire/Hub need the four digits. On a skeletal part the suffix is optional.
-    const FString Base = WyVehiclePartBase(Name);
-    const bool Numbered = Base.Len() != Name.Len();
     if (!Skeletal)
-        return Numbered ? Base == TEXT("Tire") || Base == TEXT("Hub")
-                        : Base == TEXT("BrakeB") || Base == TEXT("BrakeR") || Base == TEXT("BrakeF");
+        return WyIsStaticWheelPart(Name);
     static const TSet<FString> BodyParts = {
         TEXT("Body"),     TEXT("DoorModelFL"), TEXT("DoorModelFR"), TEXT("DoorWindowFL"), TEXT("DoorWindowFR"),
         TEXT("Engine"),   TEXT("FrontKit"),    TEXT("RearKit"),     TEXT("Hood"),         TEXT("Interior"),
         TEXT("MirrorFL"), TEXT("MirrorFR"),    TEXT("SeatFL"),      TEXT("SeatFR"),       TEXT("Sidepedals"),
         TEXT("Spoiler"),  TEXT("SteerWheel")};
-    return BodyParts.Contains(Base);
+    return BodyParts.Contains(WyVehiclePartBase(Name));
 }
 struct FStaticMeshMatch
 {
@@ -1921,6 +1917,8 @@ struct FMeshState
     TArray<FStaticMaterial> StaticMaterials;
     TArray<FSkeletalMaterial> SkeletalMaterials;
     TSet<int32> ChangedLods;
+    TMap<int32, TArray<int32>> GeneratedSections;
+    bool SlotsCompacted = false;
     TArray<FMeshBuildSettings> StaticBuild;
     TArray<FPerPlatformFloat> StaticScreenSizes;
     bool bAutoStaticScreenSize = false;
@@ -1987,6 +1985,12 @@ FMeshState Capture(UObject *Object)
         {
             auto *D = M->GetMeshDescription(I);
             S.Lods.Add(D ? *D : FMeshDescription());
+            if (!D || !D->Triangles().Num())
+            {
+                auto& Raw = S.GeneratedSections.Add(I);
+                if (const auto* Render = M->GetRenderData(); Render && Render->LODResources.IsValidIndex(I))
+                    for (const auto& Section : Render->LODResources[I].Sections) Raw.Add(Section.MaterialIndex);
+            }
             S.StaticBuild.Add(M->GetSourceModel(I).BuildSettings);
             S.StaticScreenSizes.Add(M->GetSourceModel(I).ScreenSize);
         }
@@ -2003,6 +2007,12 @@ FMeshState Capture(UObject *Object)
         {
             auto *D = I < M->GetNumSourceModels() ? M->GetMeshDescription(I) : nullptr;
             S.Lods.Add(D ? *D : FMeshDescription());
+            if (!D || !D->Triangles().Num())
+            {
+                auto& Raw = S.GeneratedSections.Add(I);
+                if (const auto* Model = M->GetImportedModel(); Model && Model->LODModels.IsValidIndex(I))
+                    for (const auto& Section : Model->LODModels[I].Sections) Raw.Add(Section.MaterialIndex);
+            }
             S.SkeletalLodInfo.Add(M->GetLODInfo(I) ? *M->GetLODInfo(I) : FSkeletalMeshLODInfo());
         }
     }
@@ -2073,6 +2083,17 @@ void ApplyMesh(UObject *Object, FMeshState &S)
             Imported->LODModels.Add(new FSkeletalMeshLODModel());
         if (Imported->LODModels.Num() > S.Lods.Num())
             Imported->LODModels.RemoveAt(S.Lods.Num(), Imported->LODModels.Num() - S.Lods.Num());
+        if (S.SlotsCompacted)
+        {
+            M->InvalidateDeriveDataCacheGUID();
+            for (const auto& Lod : S.GeneratedSections)
+            {
+                auto& Sections = Imported->LODModels[Lod.Key].Sections;
+                *M->GetLODInfo(Lod.Key) = S.SkeletalLodInfo[Lod.Key];
+                for (int32 I = 0; I < Sections.Num() && Lod.Value.IsValidIndex(I); ++I)
+                    Sections[I].MaterialIndex = Lod.Value[I];
+            }
+        }
         FBox Bounds(ForceInit);
         for (int32 I = 0; I < S.Lods.Num(); ++I)
             if (S.ChangedLods.Contains(I))
@@ -2120,6 +2141,7 @@ class FMeshChange final : public FCommandChange
     FMeshChange(FMeshState A, FMeshState B) : Before(MoveTemp(A)), After(MoveTemp(B))
     {
         Before.ChangedLods = After.ChangedLods;
+        Before.SlotsCompacted = After.SlotsCompacted;
     }
     void Apply(UObject *O) override
     {
@@ -2277,7 +2299,7 @@ struct FPlan
     UObject *Object = nullptr;
     FMeshState Mesh;
     TMap<int32, FName> PendingMaterials;
-    TSet<int32> BakedSectionLods;
+    TSet<int32> BakedSectionLods, NamedLods;
     FKAggregateGeom Shapes;
     bool bPartialPhysicsInitialized = false;
     bool New = false;
@@ -2329,7 +2351,6 @@ bool PrepareSlots(FPlan& P, FMeshInput& Input, TArray<MaterialType>& Materials, 
     auto& ScopeSlots = P.Mesh.MaterialScopes.FindOrAdd(Scope);
     ScopeSlots.Reset();
     TSet<int32> AllIds(Input.MaterialIds);
-    for (const auto& Pair : Input.SlotNames) AllIds.Add(Pair.Key);
     auto Ids = AllIds.Array();
     Ids.Sort();
     TMap<int32, int32> LocalToGlobal;
@@ -2381,6 +2402,8 @@ bool AlignSkeletalLODGroups(FMeshDescription& Mesh, const TArray<FName>& Slots, 
     int32 Highest = 0;
     for (auto Group : Mesh.PolygonGroups().GetElementIDs())
     {
+        if (!Mesh.GetNumPolygonGroupTriangles(Group))
+            continue;
         int32 Target = Slots.IndexOfByKey(Names[Group]);
         if (Target == INDEX_NONE)
         {
@@ -2430,6 +2453,142 @@ void SetStaticSectionMaterials(FMeshState& State, int32 Lod, const TArray<FName>
         for (int32 I = Section; I < OldCount; ++I)
             Map->Remove(Lod, I);
     }
+}
+
+// Mesh slots are shared by every part and LOD. Compact once, after staging the whole batch.
+template<typename MaterialType>
+bool CompactMaterialSlots(FPlan& P, TArray<MaterialType>& Materials, FString& Why)
+{
+    auto& S = P.Mesh;
+    const bool Skeletal = P.Kind == TEXT("skeletalPart");
+    TArray<FName> Names;
+    TMap<FName, int32> ByName;
+    for (const auto& M : Materials)
+    {
+        FName Name = M.ImportedMaterialSlotName.IsNone() ? M.MaterialSlotName : M.ImportedMaterialSlotName;
+        ByName.FindOrAdd(Name, Names.Add(Name));
+    }
+    TMap<int32, FWyMeshSlotView> Overrides;
+    TArray<TArray<int32>> Sections;
+    Sections.SetNum(S.Lods.Num());
+    TSet<int32> Used;
+    for (int32 L = 0; L < S.Lods.Num(); ++L)
+    {
+        auto& Indices = Sections[L];
+        auto& Mesh = S.Lods[L];
+        if (const auto* Raw = S.GeneratedSections.Find(L))
+        {
+            Indices = *Raw;
+            if (Skeletal)
+                for (int32 I = 0; I < Indices.Num(); ++I)
+                {
+                    const auto& Map = S.SkeletalLodInfo[L].LODMaterialMap;
+                    if (Map.IsValidIndex(I) && Materials.IsValidIndex(Map[I])) Indices[I] = Map[I];
+                }
+        }
+        else if (Skeletal && !P.NamedLods.Contains(L) && P.Object && !S.SkeletalLodInfo[L].LODMaterialMap.IsEmpty())
+        {
+            auto& View = Overrides.Add(L, WyMeshSlotView(P.Object, L, Mesh));
+            TMap<FPolygonGroupID, int32> OverriddenFaces;
+            TSet<int32> Effective;
+            for (const auto& T : View.FaceOverrides)
+            {
+                ++OverriddenFaces.FindOrAdd(Mesh.GetTrianglePolygonGroup(T.Key));
+                Effective.Add(T.Value);
+            }
+            for (const auto& G : View.Groups)
+                if (Mesh.GetNumPolygonGroupTriangles(G.Key) > OverriddenFaces.FindRef(G.Key)) Effective.Add(G.Value);
+            Indices = Effective.Array();
+        }
+        else
+        {
+            const auto GroupNames = FStaticMeshConstAttributes(Mesh).GetPolygonGroupMaterialSlotNames();
+            for (auto G : Mesh.PolygonGroups().GetElementIDs())
+                if (Mesh.GetNumPolygonGroupTriangles(G))
+                {
+                    const auto* Named = ByName.Find(GroupNames[G]);
+                    const int32 Default = (L == 0 && Named) ? *Named : G.GetValue();
+                    Indices.Add(Skeletal ? Default : S.Sections.Get(L, Indices.Num()).MaterialIndex);
+                }
+        }
+        for (int32 I : Indices)
+        {
+            if (!Materials.IsValidIndex(I))
+            {
+                Why = FString::Printf(TEXT("LOD%d contains an unresolved material section"), L);
+                return false;
+            }
+            Used.Add(I);
+        }
+    }
+    if (Used.Num() == Materials.Num()) return true;
+    TArray<FName> Kept;
+    TArray<int32> Remap;
+    Remap.Init(INDEX_NONE, Materials.Num());
+    TMap<int32, FName> Bindings;
+    TArray<MaterialType> KeptMaterials;
+    for (int32 I = 0; I < Names.Num(); ++I)
+        if (Used.Contains(I))
+        {
+            Remap[I] = Kept.Add(Names[I]);
+            KeptMaterials.Add(Materials[I]);
+            if (const auto* Pending = P.PendingMaterials.Find(I)) Bindings.Add(Remap[I], *Pending);
+        }
+    for (int32 L = 0; L < S.Lods.Num(); ++L)
+    {
+        auto& Mesh = S.Lods[L];
+        const auto& Indices = Sections[L];
+        auto* Raw = S.GeneratedSections.Find(L);
+        if (auto* View = Overrides.Find(L))
+        {
+            if (!WyBakeSkeletalSectionOverrides(Mesh, *View, Why)) return false;
+            S.SkeletalLodInfo[L].LODMaterialMap.Reset();
+            S.ChangedLods.Add(L);
+        }
+        else if (!Raw)
+        {
+            auto GroupNames = FStaticMeshAttributes(Mesh).GetPolygonGroupMaterialSlotNames();
+            int32 Section = 0;
+            for (auto G : Mesh.PolygonGroups().GetElementIDs())
+                if (Mesh.GetNumPolygonGroupTriangles(G))
+                {
+                    const FName Name = Names[Indices[Section++]];
+                    if (GroupNames[G] != Name)
+                    {
+                        GroupNames[G] = Name;
+                        S.ChangedLods.Add(L);
+                    }
+                }
+        }
+        if (Skeletal && Raw)
+        {
+            auto& Map = S.SkeletalLodInfo[L].LODMaterialMap;
+            for (int32& I : Map) I = Used.Contains(I) ? Remap[I] : INDEX_NONE;
+            for (int32 I = 0; I < Raw->Num(); ++I)
+                (*Raw)[I] = Remap[Used.Contains((*Raw)[I]) ? (*Raw)[I] : Indices[I]];
+        }
+        else if (Skeletal && L > 0)
+        {
+            if (!AlignSkeletalLODGroups(Mesh, Kept, Why)) return false;
+            S.ChangedLods.Add(L);
+        }
+        else if (!Skeletal)
+            for (int32 I = 0; I < Indices.Num(); ++I)
+            {
+                auto Current = S.Sections.Get(L, I), Original = S.OriginalSections.Get(L, I);
+                Current.MaterialIndex = Remap[Indices[I]];
+                Original.MaterialIndex = Used.Contains(Original.MaterialIndex) ? Remap[Original.MaterialIndex] : Current.MaterialIndex;
+                S.Sections.Set(L, I, Current);
+                S.OriginalSections.Set(L, I, Original);
+            }
+    }
+    for (auto& Scope : S.MaterialScopes)
+        for (auto It = Scope.Value.CreateIterator(); It; ++It)
+            if (!ByName.Contains(It.Value()) || !Used.Contains(ByName.FindChecked(It.Value()))) It.RemoveCurrent();
+    S.SlotsCompacted = true;
+    Materials = MoveTemp(KeptMaterials);
+    P.PendingMaterials = MoveTemp(Bindings);
+    return true;
 }
 
 // Shared by FKConvexElem creation and the asset-free Max selection command.
@@ -2897,9 +3056,16 @@ JObject Write(const JObject &R, const FVehicle &V)
             return Error(Name + TEXT(": ") + Why);
         if (Skel && Lod > 0 && Mesh.HasNamedSlots && !AlignSkeletalLODGroups(P.Mesh.Lods[Lod], Slots, Why))
             return Error(Name + TEXT(": ") + Why);
+        if (Mesh.HasNamedSlots)
+            P.NamedLods.Add(Lod);
         if (!Skel && Mesh.HasNamedSlots)
             SetStaticSectionMaterials(P.Mesh, Lod, Slots);
     }
+    for (auto& P : Plans)
+        if (!P.NamedLods.IsEmpty() &&
+            !(P.Kind == TEXT("skeletalPart") ? CompactMaterialSlots(P, P.Mesh.SkeletalMaterials, Why)
+                                             : CompactMaterialSlots(P, P.Mesh.StaticMaterials, Why)))
+            return Error(P.Path + TEXT(": ") + Why);
     Progress.EnterProgressFrame(1.f, LOCTEXT("CheckDependencies", "检查目标资源和依赖"));
     if (WriteSkeleton)
     {
@@ -2918,7 +3084,16 @@ JObject Write(const JObject &R, const FVehicle &V)
         return Plans.FindByPredicate([&](const FPlan &P) { return P.Path == Path; });
     };
     FPlan *BodyMesh = MeshPlan(V.Skeletal()), *BodyPhysics = MeshPlan(V.Physics());
-    FPlan *Hub = nullptr, *Tire = nullptr, *FrontBrake = nullptr, *RearBrake = nullptr;
+    struct FAxlePlan
+    {
+        FPlan *Hub, *Tire, *Brake;
+        FWyAxleMeshes Meshes() const
+        {
+            return {CastChecked<UStaticMesh>(Hub->Object), CastChecked<UStaticMesh>(Tire->Object),
+                    Brake ? CastChecked<UStaticMesh>(Brake->Object) : nullptr};
+        }
+    };
+    FAxlePlan Front{}, Rear{};
     UClass *VehicleParent = nullptr;
     if (CreateBlueprints)
     {
@@ -2926,17 +3101,22 @@ JObject Write(const JObject &R, const FVehicle &V)
         if (ExistingSkeleton || ExistingMesh || Plans.ContainsByPredicate([](const FPlan &P) { return !P.New; }) ||
             FindAsset(V.Blueprint(false)) || FindAsset(V.Blueprint(true)))
             return Error(TEXT("车辆目录已有资产，请重新比对。"));
-        Hub = MeshPlan(V.StaticMesh(WyWheelMeshPartName(EWyWheelPart::Hub, true)));
-        Tire = MeshPlan(V.StaticMesh(WyWheelMeshPartName(EWyWheelPart::Tire, true)));
-        FrontBrake = MeshPlan(V.StaticMesh(WyWheelMeshPartName(EWyWheelPart::Brake, true)));
-        RearBrake = MeshPlan(V.StaticMesh(WyWheelMeshPartName(EWyWheelPart::Brake, false)));
-        if (!RearBrake)
-            RearBrake = MeshPlan(V.StaticMesh(TEXT("BrakeB")));
         TArray<FString> Missing;
         if (!WriteSkeleton) Missing.Add(TEXT("Root"));
         if (!BodyMesh) Missing.Add(TEXT("车身骨骼网格体"));
-        if (!Hub) Missing.Add(TEXT("LOD0_Hub_0000"));
-        if (!Tire) Missing.Add(TEXT("LOD0_Tire_0000"));
+        auto WheelPlan = [&](EWyWheelPart Part, bool bFront)
+        {
+            const auto Names = WyWheelMeshNames(Part, bFront);
+            FPlan* Plan = MeshPlan(V.StaticMesh(Names.Preferred));
+            if (!Plan && Names.Fallback)
+                Plan = MeshPlan(V.StaticMesh(Names.Fallback));
+            if (!Plan && Part != EWyWheelPart::Brake)
+                Missing.Add(FString::Printf(TEXT("LOD0_%s 或 LOD0_%s"), Names.Preferred, Names.Fallback));
+            return Plan;
+        };
+        for (const bool bFront : {true, false})
+            (bFront ? Front : Rear) = {WheelPlan(EWyWheelPart::Hub, bFront), WheelPlan(EWyWheelPart::Tire, bFront),
+                                       WheelPlan(EWyWheelPart::Brake, bFront)};
         for (const FWyWheelBinding &Wheel : WyVehicleWheels)
             for (const TCHAR *Bone : {Wheel.WheelBone, Wheel.BrakeBone})
                 if (Ref.FindBoneIndex(Bone) == INDEX_NONE)
@@ -3048,9 +3228,7 @@ JObject Write(const JObject &R, const FVehicle &V)
         {
             Progress.EnterProgressFrame(1.f, LOCTEXT("CreateVehicleBlueprint", "创建并编译车辆蓝图"));
             Ok = WyCreateVehicleBlueprint(CreatePackage(*ActorPath), FName(*FPackageName::GetLongPackageAssetName(ActorPath)),
-                VehicleParent, Mesh, Animation, CastChecked<UStaticMesh>(Hub->Object), CastChecked<UStaticMesh>(Tire->Object),
-                FrontBrake ? CastChecked<UStaticMesh>(FrontBrake->Object) : nullptr,
-                RearBrake ? CastChecked<UStaticMesh>(RearBrake->Object) : nullptr, Actor, Why);
+                VehicleParent, Mesh, Animation, Front.Meshes(), Rear.Meshes(), Actor, Why);
         }
         if (Animation) Created.Add(Animation);
         if (Actor) Created.Add(Actor);
@@ -3110,15 +3288,15 @@ FString WyVehicleRootForFolder(const FString& Folder)
     return FString(TEXT("/Game/Vehicle")) / Segments[2] / VehicleName / VariantFolder;
 }
 
-const TCHAR* WyWheelMeshPartName(EWyWheelPart Part, bool bFront)
+FWyWheelMeshNames WyWheelMeshNames(EWyWheelPart Part, bool bFront)
 {
     switch (Part)
     {
-    case EWyWheelPart::Hub: return TEXT("Hub_0000");
-    case EWyWheelPart::Tire: return TEXT("Tire_0000");
-    case EWyWheelPart::Brake: return bFront ? TEXT("BrakeF") : TEXT("BrakeR");
+    case EWyWheelPart::Hub: return {bFront ? TEXT("HubF_0000") : TEXT("HubB_0000"), TEXT("Hub_0000")};
+    case EWyWheelPart::Tire: return {bFront ? TEXT("TireF_0000") : TEXT("TireB_0000"), TEXT("Tire_0000")};
+    case EWyWheelPart::Brake: return {bFront ? TEXT("BrakeF") : TEXT("BrakeR"), bFront ? nullptr : TEXT("BrakeB")};
     }
-    return nullptr;
+    return {};
 }
 
 UStaticMesh* WyFindWheelPartAsset(const UBlueprint* Blueprint, const USkeletalMesh* BodyMesh,
@@ -3127,7 +3305,8 @@ UStaticMesh* WyFindWheelPartAsset(const UBlueprint* Blueprint, const USkeletalMe
     if (!Blueprint || WheelIndex < 0 || WheelIndex >= UE_ARRAY_COUNT(WyVehicleWheels))
         return nullptr;
     const bool bFront = WyVehicleWheels[WheelIndex].bFront;
-    const TCHAR* PartName = WyWheelMeshPartName(Part, bFront);
+    const auto Names = WyWheelMeshNames(Part, bFront);
+    const TCHAR* PartName = Names.Preferred;
     if (!PartName)
         return nullptr;
     const auto VehicleFolder = [](const UObject* Object)
@@ -3144,10 +3323,9 @@ UStaticMesh* WyFindWheelPartAsset(const UBlueprint* Blueprint, const USkeletalMe
         return nullptr;
     }
     auto Match = WyAssets::MatchStaticMesh(Vehicle, PartName, false);
-    const bool bRearBrake = Part == EWyWheelPart::Brake && !bFront;
-    if (bRearBrake && !Match.Mesh && !Match.ConflictLods && !Match.bCompiling)
+    if (Names.Fallback && !Match.Mesh && !Match.ConflictLods && !Match.bCompiling)
     {
-        PartName = TEXT("BrakeB");
+        PartName = Names.Fallback;
         Match = WyAssets::MatchStaticMesh(Vehicle, PartName, false);
     }
     if (Match.ConflictLods || Match.bCompiling)
@@ -3155,7 +3333,8 @@ UStaticMesh* WyFindWheelPartAsset(const UBlueprint* Blueprint, const USkeletalMe
     else if (!Match.Mesh)
         Reason = FText::Format(LOCTEXT("WheelMeshMissing", "{0} 中缺少静态网格 {1}。"),
             FText::FromString(Vehicle.Base / TEXT("StaticMesh")),
-            FText::FromString(bRearBrake ? TEXT("SM_BrakeR 或 SM_BrakeB") : FString(TEXT("SM_")) + PartName));
+            FText::FromString(Names.Fallback ? FString::Printf(TEXT("SM_%s 或 SM_%s"), Names.Preferred, Names.Fallback)
+                                             : FString(TEXT("SM_")) + Names.Preferred));
     return Match.Mesh;
 }
 

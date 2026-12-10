@@ -320,8 +320,7 @@ struct FWyItemCache::FImpl
         if (Part.IsEmpty()) return {};
         FString Kind;
         if (Item) Item->TryGetStringField(TEXT("kind"), Kind);
-        if (Kind == TEXT("staticMesh") || Part.StartsWith(TEXT("Hub_")) || Part.StartsWith(TEXT("Tire_")) ||
-            Part == TEXT("BrakeF") || Part == TEXT("BrakeB") || Part == TEXT("BrakeR"))
+        if (Kind == TEXT("staticMesh") || WyIsStaticWheelPart(Part))
             return Path / TEXT("StaticMesh") / (TEXT("SM_") + Part);
         return Skeletal();
     }
