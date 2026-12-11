@@ -201,7 +201,7 @@ bool ReadAssembly(const FWyTrafficPaths& Paths, bool bRightOnly, FAssembly& Out,
             if (Slot.IsSet())
             {
                 Error = FText::FromString(FString::Printf(TEXT("%s 的 %s 装有多个 %s 组件，请检查车辆蓝图。"),
-                    *BP->GetName(), Wheel.WheelBone, WyWheelMeshPartName(Role.GetValue(), Wheel.bFront)));
+                    *BP->GetName(), Wheel.WheelBone, WyWheelMeshNames(Role.GetValue(), Wheel.bFront).Preferred));
                 return false;
             }
             Part.StaticMesh = Visual->GetStaticMesh();
@@ -236,7 +236,7 @@ bool CopyWheel(const FAssembly& Assembly, int32 Index, bool bStandalone, TArray<
             if (bStandalone || Role == EWyWheelPart::Tire)
             {
                 Error = FText::FromString(FString::Printf(TEXT("车辆蓝图的 %s 缺少可见且已装配的 %s。"),
-                    Wheel.WheelBone, WyWheelMeshPartName(Role, Wheel.bFront)));
+                    Wheel.WheelBone, WyWheelMeshNames(Role, Wheel.bFront).Preferred));
                 return false;
             }
             continue;
