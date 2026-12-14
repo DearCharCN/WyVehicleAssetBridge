@@ -6,7 +6,7 @@ public class WyVehicleAssetBridge : ModuleRules
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PrivateDependencyModuleNames.AddRange(new[] {
-            "Core", "CoreUObject", "Engine", "Json", "JsonUtilities",
+            "Core", "CoreUObject", "Engine", "Json", "JsonUtilities", "Projects",
             "UnrealEd", "AssetRegistry", "MeshDescription", "StaticMeshDescription",
             "Slate", "SlateCore", "InputCore", "ToolMenus", "ContentBrowser", "ContentBrowserData", "MaterialEditor",
             "SkeletalMeshDescription", "SkeletalMeshEditor", "PhysicsCore", "GeometryCore", "Chaos",

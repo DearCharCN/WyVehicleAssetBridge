@@ -1,10 +1,16 @@
 #include "WyTrafficSettings.h"
 
+#include "BlueprintEditorSettings.h"
+#include "BridgeAssets.h"
+#include "BridgeTrafficAssembly.h"
+#include "Engine/Blueprint.h"
 #include "Engine/DataAsset.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
+#include "Kismet2/KismetEditorUtilities.h"
 #include "Misc/PackageName.h"
 #include "ScopedTransaction.h"
+#include "UObject/Package.h"
 #include "UObject/UnrealType.h"
 
 #define LOCTEXT_NAMESPACE "WyTrafficSettings"
@@ -12,28 +18,88 @@
 namespace
 {
 template <typename T>
-T* LoadMesh(const FString& Package)
+T* LoadAsset(const FString& Package)
 {
     const FString Path = Package + TEXT(".") + FPackageName::GetLongPackageAssetName(Package);
     if (T* Loaded = FindObject<T>(nullptr, *Path))
         return Loaded;
     return FPackageName::DoesPackageExist(Package) ? LoadObject<T>(nullptr, *Path, nullptr, LOAD_NoWarn) : nullptr;
 }
+
+UBlueprint* ResolveProxyBlueprint(const FString& ModelName, UClass* AllowedClass,
+                                  bool& bCreated, bool& bWasDirty, FText& Result)
+{
+    constexpr const TCHAR* ParentPath = TEXT("/Script/UnrealSharp.WYTrafficProxyCS_C");
+    UClass* Parent = FindObject<UClass>(nullptr, ParentPath);
+    if (!Parent || !Parent->IsChildOf(AllowedClass))
+    {
+        Result = FText::Format(LOCTEXT("ProxyParent", "无法将 WYTrafficProxyCS 用作 LowActor，请检查项目脚本及字段要求的父类 {0}。"),
+                               FText::FromString(AllowedClass->GetPathName()));
+        return nullptr;
+    }
+    const FString Name = TEXT("BP_Traffic_") + ModelName + TEXT("_Proxy");
+    const FString PackageName = TEXT("/Game/WorldLogic/Traffic/Vehicles/") + Name;
+    const bool bOnDisk = FPackageName::DoesPackageExist(PackageName);
+    UPackage* Package = bOnDisk ? LoadPackage(nullptr, *PackageName, LOAD_None) : FindPackage(nullptr, *PackageName);
+    if (Package)
+    {
+        Package->FullyLoad();
+        if (UObject* Existing = FindObjectFast<UObject>(Package, FName(*Name)))
+        {
+            UBlueprint* BP = Cast<UBlueprint>(Existing);
+            if (BP && BP->Status != BS_Error && BP->GeneratedClass && BP->GeneratedClass->IsChildOf(Parent))
+                return BP;
+            Result = FText::Format(LOCTEXT("WrongProxy", "路径 {0} 已有资产，需要可用的 WYTrafficProxyCS 子蓝图。"),
+                                   FText::FromString(PackageName));
+            return nullptr;
+        }
+    }
+    const FName GeneratedName(*(Name + TEXT("_C")));
+    const bool bOccupied = Package && (Package->FindAssetInPackage() || FindObjectFast<UObject>(Package, GeneratedName));
+    if (bOnDisk || bOccupied)
+    {
+        Result = FText::Format(LOCTEXT("OccupiedProxy", "无法在已有包 {0} 中创建代理蓝图，请检查该路径的资产。"),
+                               FText::FromString(PackageName));
+        return nullptr;
+    }
+    if (!FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent))
+    {
+        Result = LOCTEXT("CannotCreateProxy", "当前工程不允许基于 WYTrafficProxyCS 创建代理蓝图。");
+        return nullptr;
+    }
+    if (!Package)
+        Package = CreatePackage(*PackageName);
+    bWasDirty = Package->IsDirty();
+    // The factory compiles once internally. Keep the completed Blueprint out of the
+    // transaction until its generated class is valid, so redo restores it whole.
+    TGuardValue<TEnumAsByte<ESaveOnCompile>> NoAutoSave(GetMutableDefault<UBlueprintEditorSettings>()->SaveOnCompile, SoC_Never);
+    UBlueprint* BP = FKismetEditorUtilities::CreateBlueprint(Parent, Package, FName(*Name), BPTYPE_Normal);
+    if (BP)
+        FKismetEditorUtilities::CompileBlueprint(BP, EBlueprintCompileOptions::SkipSave | EBlueprintCompileOptions::SkipGarbageCollection);
+    if (!BP || BP->Status == BS_Error || !BP->GeneratedClass || !BP->GeneratedClass->IsChildOf(Parent))
+    {
+        if (BP)
+        {
+            BP->ClearFlags(RF_Public | RF_Standalone);
+            const FName DiscardName = MakeUniqueObjectName(GetTransientPackage(), BP->GetClass(), BP->GetFName());
+            BP->Rename(*DiscardName.ToString(), GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
+        }
+        Package->SetDirtyFlag(bWasDirty);
+        Result = FText::Format(LOCTEXT("CompileFailed", "创建或编译 {0} 失败，请查看蓝图编译日志。"), FText::FromString(Name));
+        return nullptr;
+    }
+    bCreated = true;
+    return BP;
+}
 }
 
-bool WyTrafficSettings::Apply(const FString& ModelName, const FString& SkeletalMeshPackage,
-                              const FString& ProxyMeshPackage, FText& Result)
+bool WyTrafficSettings::Apply(const FWyTrafficPaths& Paths, FText& Result)
 {
-    USkeletalMesh* VehicleMesh = LoadMesh<USkeletalMesh>(SkeletalMeshPackage);
-    if (!VehicleMesh)
-    {
-        Result = FText::Format(LOCTEXT("MissingVehicle", "无法加载车型骨骼网格体 {0}。"), FText::FromString(SkeletalMeshPackage));
-        return false;
-    }
-    UStaticMesh* ProxyMesh = LoadMesh<UStaticMesh>(ProxyMeshPackage);
+    const FString& ModelName = Paths.VehicleName;
+    UStaticMesh* ProxyMesh = LoadAsset<UStaticMesh>(Paths.ProxyPackage);
     if (!ProxyMesh)
     {
-        Result = FText::Format(LOCTEXT("MissingProxy", "请先完成第一步，生成整车静态网格体 {0}。"), FText::FromString(ProxyMeshPackage));
+        Result = FText::Format(LOCTEXT("MissingProxy", "请先完成第一步，生成整车静态网格体 {0}。"), FText::FromString(Paths.ProxyPackage));
         return false;
     }
 
@@ -48,12 +114,30 @@ bool WyTrafficSettings::Apply(const FString& ModelName, const FString& SkeletalM
     auto* Vehicles = FindFProperty<FArrayProperty>(Settings->GetClass(), TEXT("Vehicles"));
     const auto* Entry = Vehicles ? CastField<FStructProperty>(Vehicles->Inner) : nullptr;
     const auto* NameField = Entry ? FindFProperty<FStrProperty>(Entry->Struct, TEXT("Name")) : nullptr;
-    const auto* VehicleField = Entry ? FindFProperty<FObjectProperty>(Entry->Struct, TEXT("VehicleMesh")) : nullptr;
+    const auto* HighField = Entry ? FindFProperty<FClassProperty>(Entry->Struct, TEXT("HighActor")) : nullptr;
+    const auto* LowField = Entry ? FindFProperty<FClassProperty>(Entry->Struct, TEXT("LowActor")) : nullptr;
     const auto* ProxyField = Entry ? FindFProperty<FObjectProperty>(Entry->Struct, TEXT("ProxyMesh")) : nullptr;
-    if (!NameField || !VehicleField || VehicleField->PropertyClass != USkeletalMesh::StaticClass() ||
-        !ProxyField || ProxyField->PropertyClass != UStaticMesh::StaticClass())
+    // Older project schemas also store a skeletal mesh beside the actor classes.
+    const FProperty* LegacyMesh = Entry ? Entry->Struct->FindPropertyByName(TEXT("VehicleMesh")) : nullptr;
+    const auto* VehicleField = CastField<FObjectProperty>(LegacyMesh);
+    if (!NameField || !HighField || !HighField->MetaClass || !LowField || !LowField->MetaClass ||
+        !ProxyField || ProxyField->PropertyClass != UStaticMesh::StaticClass() ||
+        (LegacyMesh && (!VehicleField || VehicleField->PropertyClass != USkeletalMesh::StaticClass())))
     {
-        Result = LOCTEXT("InvalidFields", "DA_WYTrafficSettings 的 Vehicles 字段不符合车型结构，请检查 Name、VehicleMesh 和 ProxyMesh 的类型。");
+        Result = LOCTEXT("InvalidTrafficFields", "交通配置的 Vehicles 字段类型不匹配，请检查 Name、HighActor、LowActor、ProxyMesh 及旧版 VehicleMesh。");
+        return false;
+    }
+    USkeletalMesh* VehicleMesh = VehicleField ? LoadAsset<USkeletalMesh>(Paths.BodyPackage) : nullptr;
+    if (VehicleField && !VehicleMesh)
+    {
+        Result = FText::Format(LOCTEXT("MissingVehicle", "无法加载车型骨骼网格体 {0}。"), FText::FromString(Paths.BodyPackage));
+        return false;
+    }
+    UBlueprint* HighBP = LoadAsset<UBlueprint>(Paths.BlueprintPackage);
+    if (!HighBP || HighBP->Status == BS_Error || !HighBP->GeneratedClass || !HighBP->GeneratedClass->IsChildOf(HighField->MetaClass))
+    {
+        Result = FText::Format(LOCTEXT("WrongHighActor", "HighActor 需要 {0} 的子类，请检查车辆蓝图 {1} 的父类和编译状态。"),
+                               FText::FromString(HighField->MetaClass->GetPathName()), FText::FromString(Paths.BlueprintPackage));
         return false;
     }
 
@@ -71,11 +155,18 @@ bool WyTrafficSettings::Apply(const FString& ModelName, const FString& SkeletalM
         Match = Index;
     }
     const bool bCreate = Match == INDEX_NONE;
-    if (!bCreate)
+    bool bCreatedBP = false;
+    bool bWasDirty = false;
+    UBlueprint* LowBP = ResolveProxyBlueprint(ModelName, LowField->MetaClass, bCreatedBP, bWasDirty, Result);
+    if (!LowBP)
+        return false;
+    if (!bCreate && !bCreatedBP)
     {
         const void* Row = Rows.GetRawPtr(Match);
         if (NameField->GetPropertyValue_InContainer(Row).Equals(ModelName, ESearchCase::CaseSensitive) &&
-            VehicleField->GetObjectPropertyValue_InContainer(Row) == VehicleMesh &&
+            HighField->GetObjectPropertyValue_InContainer(Row) == HighBP->GeneratedClass.Get() &&
+            LowField->GetObjectPropertyValue_InContainer(Row) == LowBP->GeneratedClass.Get() &&
+            (!VehicleField || VehicleField->GetObjectPropertyValue_InContainer(Row) == VehicleMesh) &&
             ProxyField->GetObjectPropertyValue_InContainer(Row) == ProxyMesh)
         {
             Result = FText::Format(LOCTEXT("Current", "{0} 的交通配置已是最新。"), FText::FromString(ModelName));
@@ -83,7 +174,9 @@ bool WyTrafficSettings::Apply(const FString& ModelName, const FString& SkeletalM
         }
     }
 
-    const FScopedTransaction Transaction(LOCTEXT("Transaction", "配置交通车型网格体"));
+    const FScopedTransaction Transaction(LOCTEXT("ConfigureActors", "配置交通车型蓝图与网格体"));
+    if (bCreatedBP)
+        WyRegisterCreatedAsset(LowBP, bWasDirty);
     Settings->SetFlags(RF_Transactional);
     Settings->Modify();
     Settings->PreEditChange(Vehicles);
@@ -91,7 +184,10 @@ bool WyTrafficSettings::Apply(const FString& ModelName, const FString& SkeletalM
         Match = Rows.AddValue();
     void* Row = Rows.GetRawPtr(Match);
     NameField->SetPropertyValue_InContainer(Row, ModelName);
-    VehicleField->SetObjectPropertyValue_InContainer(Row, VehicleMesh);
+    HighField->SetObjectPropertyValue_InContainer(Row, HighBP->GeneratedClass.Get());
+    LowField->SetObjectPropertyValue_InContainer(Row, LowBP->GeneratedClass.Get());
+    if (VehicleField)
+        VehicleField->SetObjectPropertyValue_InContainer(Row, VehicleMesh);
     ProxyField->SetObjectPropertyValue_InContainer(Row, ProxyMesh);
     FPropertyChangedEvent Changed(Vehicles, bCreate ? EPropertyChangeType::ArrayAdd : EPropertyChangeType::ValueSet);
     Settings->PostEditChangeProperty(Changed);

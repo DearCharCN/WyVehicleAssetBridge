@@ -38,10 +38,7 @@ bool WyGetTrafficPaths(const FString& Folder, FWyTrafficPaths& Out)
         if (!PackageHasAsset(Out.BodyPackage) && PackageHasAsset(ExistingName))
             Out.BodyPackage = ExistingName;
     }
-    const FString Prefix = Root / TEXT("StaticMesh") / (TEXT("SM_") + Out.VehicleName);
-    Out.ProxyPackage = Prefix + TEXT("_Traffic_LOD3");
-    Out.FrontWheelPackage = Prefix + TEXT("_WheelF_Traffic");
-    Out.RearWheelPackage = Prefix + TEXT("_WheelR_Traffic");
+    Out.ProxyPackage = Root / TEXT("StaticMesh") / (TEXT("SM_") + Out.VehicleName + TEXT("_Traffic_LOD3"));
     return true;
 }
 
@@ -147,7 +144,7 @@ bool ResolveMount(const FMounts& Mounts, USceneComponent* Visual, USkeletalMeshC
     return true;
 }
 
-bool ReadAssembly(const FWyTrafficPaths& Paths, bool bRightOnly, FAssembly& Out, FText& Error)
+bool ReadAssembly(const FWyTrafficPaths& Paths, FAssembly& Out, FText& Error)
 {
     const FString ObjectPath = Paths.BlueprintPackage + TEXT(".") + FPackageName::GetShortName(Paths.BlueprintPackage);
     UBlueprint* BP = LoadObject<UBlueprint>(nullptr, *ObjectPath);
@@ -190,8 +187,6 @@ bool ReadAssembly(const FWyTrafficPaths& Paths, bool bRightOnly, FAssembly& Out,
         for (int32 Index = 0; Index < WheelCount; ++Index)
         {
             const FWyWheelBinding& Wheel = WyVehicleWheels[Index];
-            if (bRightOnly && Wheel.bLeft)
-                continue;
             const bool bByBone = Bone == Wheel.WheelBone || Bone == Wheel.BrakeBone;
             if (!bByBone && !Bone.IsNone())
                 continue;
@@ -213,68 +208,30 @@ bool ReadAssembly(const FWyTrafficPaths& Paths, bool bRightOnly, FAssembly& Out,
     return true;
 }
 
-bool CopyWheel(const FAssembly& Assembly, int32 Index, bool bStandalone, TArray<FWyTrafficMeshPart>& Parts, FText& Error)
-{
-    const FWyWheelBinding& Wheel = WyVehicleWheels[Index];
-    FVector Center = FVector::ZeroVector;
-    if (bStandalone)
-    {
-        const USkeletalMesh* Mesh = Assembly.Body.SkeletalMesh;
-        const int32 Bone = Mesh->GetRefSkeleton().FindBoneIndex(Wheel.WheelBone);
-        if (Bone == INDEX_NONE)
-        {
-            Error = FText::FromString(FString::Printf(TEXT("车身骨骼缺少车轮挂点 %s。"), Wheel.WheelBone));
-            return false;
-        }
-        Center = Mesh->GetRefSkeleton().GetBoneAbsoluteTransform(Bone).GetLocation();
-    }
-    for (EWyWheelPart Role : Roles)
-    {
-        const auto& Slot = Assembly.Wheels[Index][static_cast<int32>(Role)];
-        if (!Slot.IsSet())
-        {
-            if (bStandalone || Role == EWyWheelPart::Tire)
-            {
-                Error = FText::FromString(FString::Printf(TEXT("车辆蓝图的 %s 缺少可见且已装配的 %s。"),
-                    Wheel.WheelBone, WyWheelMeshNames(Role, Wheel.bFront).Preferred));
-                return false;
-            }
-            continue;
-        }
-        FWyTrafficMeshPart& Part = Parts.Add_GetRef(Slot.GetValue());
-        Part.Transform.AddToTranslation(-Center);
-    }
-    return true;
-}
 }
 
 bool WyGatherTrafficProxy(const FWyTrafficPaths& Paths, TArray<FWyTrafficMeshPart>& Parts, FText& Error)
 {
     FAssembly Assembly;
-    if (!ReadAssembly(Paths, false, Assembly, Error))
+    if (!ReadAssembly(Paths, Assembly, Error))
         return false;
     TArray<FWyTrafficMeshPart> Result = { MoveTemp(Assembly.Body) };
     for (int32 Index = 0; Index < WheelCount; ++Index)
-        if (!CopyWheel(Assembly, Index, false, Result, Error))
-            return false;
-    Parts = MoveTemp(Result);
-    return true;
-}
-
-bool WyGatherTrafficWheels(const FWyTrafficPaths& Paths, TArray<FWyTrafficMeshPart>& Front,
-                           TArray<FWyTrafficMeshPart>& Rear, FText& Error)
-{
-    FAssembly Assembly;
-    if (!ReadAssembly(Paths, true, Assembly, Error))
-        return false;
-    TArray<FWyTrafficMeshPart> FrontParts, RearParts;
-    for (int32 Index = 0; Index < WheelCount; ++Index)
     {
         const FWyWheelBinding& Wheel = WyVehicleWheels[Index];
-        if (!Wheel.bLeft && !CopyWheel(Assembly, Index, true, Wheel.bFront ? FrontParts : RearParts, Error))
-            return false;
+        for (EWyWheelPart Role : Roles)
+        {
+            auto& Slot = Assembly.Wheels[Index][static_cast<int32>(Role)];
+            if (Slot.IsSet())
+                Result.Add(MoveTemp(Slot.GetValue()));
+            else if (Role == EWyWheelPart::Tire)
+            {
+                Error = FText::FromString(FString::Printf(TEXT("车辆蓝图的 %s 缺少可见且已装配的 %s。"),
+                    Wheel.WheelBone, WyWheelMeshNames(Role, Wheel.bFront).Preferred));
+                return false;
+            }
+        }
     }
-    Front = MoveTemp(FrontParts);
-    Rear = MoveTemp(RearParts);
+    Parts = MoveTemp(Result);
     return true;
 }

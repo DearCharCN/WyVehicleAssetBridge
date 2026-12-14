@@ -12,8 +12,6 @@ struct FWyTrafficPaths
     FString BlueprintPackage;
     FString BodyPackage;
     FString ProxyPackage;
-    FString FrontWheelPackage;
-    FString RearWheelPackage;
 };
 
 struct FWyTrafficMeshPart
@@ -26,5 +24,3 @@ struct FWyTrafficMeshPart
 
 bool WyGetTrafficPaths(const FString& Folder, FWyTrafficPaths& Out);
 bool WyGatherTrafficProxy(const FWyTrafficPaths& Paths, TArray<FWyTrafficMeshPart>& Parts, FText& Error);
-bool WyGatherTrafficWheels(const FWyTrafficPaths& Paths, TArray<FWyTrafficMeshPart>& Front,
-                           TArray<FWyTrafficMeshPart>& Rear, FText& Error);

@@ -67,16 +67,8 @@ TSharedRef<SWidget> SWyVehicleTexturePanel::BuildTrafficPage()
         LOCTEXT("ProxyDescription", "按蓝图装配位置合并车身和四个车轮。各部件优先取 LOD3，缺少时依次取 LOD2、LOD1、LOD0。"),
         TAttribute<FText>::CreateLambda([this] { return FText::FromString(FPackageName::GetShortName(TrafficPaths.ProxyPackage)); }),
         TAttribute<FText>::CreateLambda([this] { return ProxyButtonText; }));
-    AddStep(ETrafficStep::Wheels, 2, LOCTEXT("BakeWheels", "2. 合并前后轮网格"),
-        LOCTEXT("WheelsDescription", "分别以右前轮、右后轮的轮心为轴心，逐层合并轮毂、轮胎和刹车。部件层数不足时复用最后一层 LOD。"),
-        TAttribute<FText>::CreateLambda([this] {
-            if (TrafficPaths.VehicleName.IsEmpty())
-                return FText::GetEmpty();
-            return FText::FromString(FPackageName::GetShortName(TrafficPaths.FrontWheelPackage) + TEXT("\n") +
-                FPackageName::GetShortName(TrafficPaths.RearWheelPackage));
-        }), TAttribute<FText>::CreateLambda([this] { return WheelsButtonText; }));
-    AddStep(ETrafficStep::Settings, 3, LOCTEXT("Configure", "3. 配置交通车辆"),
-        LOCTEXT("SettingsDescription", "在 Vehicles 中按车型名新增或更新条目，将 VehicleMesh 设为车身骨骼网格，ProxyMesh 设为第一步的整车网格。"),
+    AddStep(ETrafficStep::Settings, 2, LOCTEXT("Configure", "2. 配置交通车辆"),
+        LOCTEXT("SettingsDescription", "在 Vehicles 中按车型名新增或更新条目。HighActor 使用车辆蓝图，LowActor 使用交通代理蓝图（缺少时创建），ProxyMesh 使用第一步的整车网格。"),
         FText::FromString(TEXT("DA_WYTrafficSettings / Vehicles")), LOCTEXT("Apply", "写入配表"));
 
     return SNew(SBox).Padding(8)
@@ -98,17 +90,9 @@ TSharedRef<SWidget> SWyVehicleTexturePanel::BuildTrafficPage()
     ];
 }
 
-void SWyVehicleTexturePanel::RefreshTrafficButtons()
+void SWyVehicleTexturePanel::RefreshTrafficProxyButton()
 {
     ProxyButtonText = TrafficMeshExists(TrafficPaths.ProxyPackage) ? LOCTEXT("UpdateProxy", "更新网格体") : LOCTEXT("CreateProxy", "创建网格体");
-    const bool bFront = TrafficMeshExists(TrafficPaths.FrontWheelPackage);
-    const bool bRear = TrafficMeshExists(TrafficPaths.RearWheelPackage);
-    if (bFront && bRear)
-        WheelsButtonText = LOCTEXT("UpdateWheels", "更新前后轮");
-    else if (bFront || bRear)
-        WheelsButtonText = LOCTEXT("SyncWheels", "补齐并更新前后轮");
-    else
-        WheelsButtonText = LOCTEXT("CreateWheels", "创建前后轮");
 }
 
 FReply SWyVehicleTexturePanel::RunTrafficStep(ETrafficStep Step)
@@ -128,16 +112,11 @@ FReply SWyVehicleTexturePanel::RunTrafficStep(ETrafficStep Step)
         if (!bTrafficError)
             TrafficResult = FText::Format(LOCTEXT("ProxyReady", "已烘焙 {0}。"), FText::FromString(FPackageName::GetShortName(TrafficPaths.ProxyPackage)));
         break;
-    case ETrafficStep::Wheels:
-        bTrafficError = !WyBakeTrafficWheels(TrafficPaths, TrafficResult);
-        if (!bTrafficError)
-            TrafficResult = LOCTEXT("WheelsReady", "已生成前轮和后轮静态网格。");
-        break;
     case ETrafficStep::Settings:
-        bTrafficError = !WyTrafficSettings::Apply(TrafficPaths.VehicleName, TrafficPaths.BodyPackage, TrafficPaths.ProxyPackage, TrafficResult);
+        bTrafficError = !WyTrafficSettings::Apply(TrafficPaths, TrafficResult);
         break;
     }
-    RefreshTrafficButtons();
+    RefreshTrafficProxyButton();
     return FReply::Handled();
 }
 

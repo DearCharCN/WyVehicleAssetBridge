@@ -1,12 +1,14 @@
 #include "Modules/ModuleManager.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Async/Async.h"
+#include "Brushes/SlateImageBrush.h"
 #include "Containers/Ticker.h"
 #include "Containers/Queue.h"
 #include "Dom/JsonObject.h"
 #include "HAL/Event.h"
 #include "HAL/FileManager.h"
 #include "IPAddress.h"
+#include "Interfaces/IPluginManager.h"
 #include "Misc/App.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
@@ -16,6 +18,8 @@
 #include "Serialization/JsonSerializer.h"
 #include "SocketSubsystem.h"
 #include "Sockets.h"
+#include "Styling/SlateStyle.h"
+#include "Styling/SlateStyleRegistry.h"
 #include "BridgeAssets.h"
 #include "BridgeItemCache.h"
 #include "BridgeConnectionStatus.h"
@@ -725,6 +729,7 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
     bool bPumping = false;
     FTSTicker::FDelegateHandle Ticker;
     bool bRegisteredEditorTools = false;
+    TUniquePtr<FSlateStyleSet> VehicleToolsStyle;
     TWeakPtr<SWindow> ToolsWindow;
 
     void OpenVehicleTools()
@@ -758,7 +763,8 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
         ToolsMenu->FindOrAddSection("WyVehicleTools").AddMenuEntry(
             "WyVehicleAssetBridge.OpenVehicleTools", VehicleToolsTitle(),
             NSLOCTEXT("WyVehicleAssetBridge", "OpenVehicleToolsTip", "打开当前载具的编辑工具"),
-            FSlateIcon(), FUIAction(FExecuteAction::CreateRaw(this, &FWyVehicleAssetBridgeModule::OpenVehicleTools)));
+            FSlateIcon(VehicleToolsStyle->GetStyleSetName(), "VehicleTools", "VehicleTools"),
+            FUIAction(FExecuteAction::CreateRaw(this, &FWyVehicleAssetBridgeModule::OpenVehicleTools)));
     }
     void Close(FSocket*& Socket)
     {
@@ -840,6 +846,11 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
             return;
         if (!IsRunningCommandlet() && FSlateApplication::IsInitialized())
         {
+            VehicleToolsStyle = MakeUnique<FSlateStyleSet>("WyVehicleAssetBridge");
+            VehicleToolsStyle->SetContentRoot(IPluginManager::Get().FindPlugin(TEXT("WyVehicleAssetBridge"))->GetBaseDir() / TEXT("Resources"));
+            VehicleToolsStyle->Set("VehicleTools", new FSlateVectorImageBrush(
+                VehicleToolsStyle->RootToContentDir(TEXT("VehicleTools.svg")), FVector2D(16, 16)));
+            FSlateStyleRegistry::RegisterSlateStyle(*VehicleToolsStyle);
             ConnectionStatus.Disconnect = [this](uint64 SessionId) { DisconnectClient(SessionId); };
             UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FWyVehicleAssetBridgeModule::RegisterToolsMenu));
             bRegisteredEditorTools = true;
@@ -874,6 +885,8 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
             WyUnregisterWheelMenu();
             if (const TSharedPtr<SWindow> Window = ToolsWindow.Pin(); Window && FSlateApplication::IsInitialized())
                 FSlateApplication::Get().DestroyWindowImmediately(Window.ToSharedRef());
+            FSlateStyleRegistry::UnRegisterSlateStyle(*VehicleToolsStyle);
+            VehicleToolsStyle.Reset();
         }
         if (Ticker.IsValid())
             FTSTicker::GetCoreTicker().RemoveTicker(Ticker);

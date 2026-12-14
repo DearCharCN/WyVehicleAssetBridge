@@ -20,6 +20,8 @@
 
 namespace
 {
+constexpr int32 ProxySourceLOD = 3;
+
 struct FTrafficSection
 {
     uint32 FirstIndex;
@@ -45,9 +47,9 @@ int32 NumLODs(const FWyTrafficMeshPart& Part)
 
 // Built buffers include auto-reduced LODs and have the source build scale applied.
 // Skeletal render positions are in the reference pose, in body mesh space.
-bool ReadLOD(const FWyTrafficMeshPart& Part, int32 RequestedLOD, FTrafficLOD& Out)
+bool ReadLOD(const FWyTrafficMeshPart& Part, FTrafficLOD& Out)
 {
-    for (int32 LOD = FMath::Min(RequestedLOD, NumLODs(Part) - 1); LOD >= 0; --LOD)
+    for (int32 LOD = FMath::Min(ProxySourceLOD, NumLODs(Part) - 1); LOD >= 0; --LOD)
     {
         Out.Sections.Reset();
         if (Part.StaticMesh)
@@ -112,10 +114,10 @@ int32 FindBakedMaterial(const FWyTrafficMeshPart& Part, int32 Slot, TArray<FStat
     return Materials.Emplace(Material, Name, Name);
 }
 
-bool AppendPart(const FWyTrafficMeshPart& Part, int32 LOD, FMeshDescription& Mesh, TArray<FStaticMaterial>& Materials)
+bool AppendPart(const FWyTrafficMeshPart& Part, FMeshDescription& Mesh, TArray<FStaticMaterial>& Materials)
 {
     FTrafficLOD Source;
-    if (!ReadLOD(Part, LOD, Source))
+    if (!ReadLOD(Part, Source))
         return false;
     const auto& Positions = Source.Vertices->PositionVertexBuffer;
     const auto& Surface = Source.Vertices->StaticMeshVertexBuffer;
@@ -184,18 +186,14 @@ bool AppendPart(const FWyTrafficMeshPart& Part, int32 LOD, FMeshDescription& Mes
 
 struct FTrafficBake
 {
-    FString PackageName;
     UStaticMesh* Asset = nullptr;
-    bool bCreated = false;
     bool bWasPackageDirty = false;
-    TArray<FMeshDescription> LODs;
+    FMeshDescription Mesh;
     TArray<FStaticMaterial> Materials;
 };
 
-bool PrepareBake(const FString& PackageName, const TArray<FWyTrafficMeshPart>& Parts, bool bAllLODs,
-                 FTrafficBake& Out, FText& Error)
+bool PrepareBake(const FString& PackageName, const TArray<FWyTrafficMeshPart>& Parts, FTrafficBake& Out, FText& Error)
 {
-    Out.PackageName = PackageName;
     UPackage* Package = FindPackage(nullptr, *PackageName);
     const bool bOnDisk = FPackageName::DoesPackageExist(PackageName);
     if (bOnDisk)
@@ -224,29 +222,20 @@ bool PrepareBake(const FString& PackageName, const TArray<FWyTrafficMeshPart>& P
     }
     FStaticMeshCompilingManager::Get().FinishCompilation(Statics);
     FSkinnedAssetCompilingManager::Get().FinishCompilation(Skins);
-    int32 Count = 1;
-    if (bAllLODs)
-        for (const auto& Part : Parts)
-            Count = FMath::Max(Count, NumLODs(Part));
     if (Parts.IsEmpty())
     {
         Error = LOCTEXT("Empty", "没有可用于烘焙的网格体。");
         return false;
     }
-    for (int32 LOD = 0; LOD < Count; ++LOD)
+    FStaticMeshAttributes(Out.Mesh).Register();
+    for (const auto& Part : Parts)
     {
-        FMeshDescription& Mesh = Out.LODs.AddDefaulted_GetRef();
-        FStaticMeshAttributes(Mesh).Register();
-        for (const auto& Part : Parts)
+        if (!AppendPart(Part, Out.Mesh, Out.Materials))
         {
-            const int32 Requested = bAllLODs ? LOD : 3;
-            if (!AppendPart(Part, Requested, Mesh, Out.Materials))
-            {
-                const UObject* Source = Part.StaticMesh ? static_cast<UObject*>(Part.StaticMesh) : Part.SkeletalMesh;
-                Error = FText::Format(LOCTEXT("InvalidLOD", "无法烘焙 {0} 的 LOD{1}，请检查网格数据和组件变换。"),
-                    FText::FromString(GetPathNameSafe(Source)), FText::AsNumber(Requested));
-                return false;
-            }
+            const UObject* Source = Part.StaticMesh ? static_cast<UObject*>(Part.StaticMesh) : Part.SkeletalMesh;
+            Error = FText::Format(LOCTEXT("InvalidLOD", "无法烘焙 {0} 的 LOD{1}，请检查网格数据和组件变换。"),
+                FText::FromString(GetPathNameSafe(Source)), FText::AsNumber(ProxySourceLOD));
+            return false;
         }
     }
     return true;
@@ -268,31 +257,27 @@ void WriteBake(FTrafficBake& Bake)
         Asset->GetNaniteSettings().NaniteAssemblyData = {};
     if (!Asset->GetLODGroup().IsNone())
         Asset->SetLODGroup(NAME_None, false, false);
-    Asset->SetNumSourceModels(Bake.LODs.Num());
+    Asset->SetNumSourceModels(1);
     Asset->GetStaticMaterials() = Bake.Materials;
     Asset->GetSectionInfoMap().Clear();
     Asset->GetOriginalSectionInfoMap().Clear();
     Asset->SetAutoComputeLODScreenSize(true);
-    for (int32 LOD = 0; LOD < Bake.LODs.Num(); ++LOD)
+    auto& Model = Asset->GetSourceModel(0);
+    Model.ReductionSettings = FMeshReductionSettings();
+    Model.ReductionSettings.BaseLODModel = 0;
+    Model.BuildSettings = FMeshBuildSettings();
+    Model.BuildSettings.bRecomputeNormals = false;
+    Model.BuildSettings.bRecomputeTangents = false;
+    Model.BuildSettings.bGenerateLightmapUVs = false;
+    int32 SectionIndex = 0;
+    for (FPolygonGroupID Group : Bake.Mesh.PolygonGroups().GetElementIDs())
     {
-        auto& Model = Asset->GetSourceModel(LOD);
-        Model.ReductionSettings = FMeshReductionSettings();
-        Model.ReductionSettings.BaseLODModel = LOD;
-        Model.BuildSettings = FMeshBuildSettings();
-        Model.BuildSettings.bRecomputeNormals = false;
-        Model.BuildSettings.bRecomputeTangents = false;
-        Model.BuildSettings.bGenerateLightmapUVs = false;
-        // A coarser LOD can omit slots. UE addresses sections consecutively per LOD.
-        int32 SectionIndex = 0;
-        for (FPolygonGroupID Group : Bake.LODs[LOD].PolygonGroups().GetElementIDs())
-        {
-            const FMeshSectionInfo Info(Group.GetValue());
-            Asset->GetSectionInfoMap().Set(LOD, SectionIndex, Info);
-            Asset->GetOriginalSectionInfoMap().Set(LOD, SectionIndex++, Info);
-        }
-        Asset->CreateMeshDescription(LOD, MoveTemp(Bake.LODs[LOD]));
-        Asset->CommitMeshDescription(LOD);
+        const FMeshSectionInfo Info(Group.GetValue());
+        Asset->GetSectionInfoMap().Set(0, SectionIndex, Info);
+        Asset->GetOriginalSectionInfoMap().Set(0, SectionIndex++, Info);
     }
+    Asset->CreateMeshDescription(0, MoveTemp(Bake.Mesh));
+    Asset->CommitMeshDescription(0);
     Asset->PostEditChange();
     TArray<UStaticMesh*> Compiling = {Asset};
     FStaticMeshCompilingManager::Get().FinishCompilation(Compiling);
@@ -323,62 +308,39 @@ private:
     }
 };
 
-void CommitBakes(TArrayView<FTrafficBake> Bakes, const FText& TransactionName)
-{
-    // Newly created assets participate as complete objects. Build before the transaction
-    // so Undo/Redo can move them out of/into their packages with the full render data.
-    for (auto& Bake : Bakes)
-    {
-        if (!Bake.Asset)
-        {
-            UPackage* Package = CreatePackage(*Bake.PackageName);
-            Bake.Asset = NewObject<UStaticMesh>(Package, FName(*FPackageName::GetLongPackageAssetName(Bake.PackageName)),
-                RF_Public | RF_Standalone | RF_Transactional);
-            Bake.bCreated = true;
-            WriteBake(Bake);
-        }
-    }
-    FScopedTransaction Transaction(TransactionName);
-    for (auto& Bake : Bakes)
-    {
-        if (Bake.bCreated)
-            WyRegisterCreatedAsset(Bake.Asset, Bake.bWasPackageDirty);
-        else
-        {
-            Bake.Asset->SetFlags(RF_Transactional);
-            Bake.Asset->Modify();
-            // UE replays records backwards for Undo and forwards for Redo.
-            // Both callbacks need the restored bulk geometry in place first.
-            if (GUndo)
-                GUndo->StoreUndo(Bake.Asset, MakeUnique<FRefreshTrafficBounds>(false));
-            Bake.Asset->ModifyAllMeshDescriptions();
-            WriteBake(Bake);
-            if (GUndo)
-                GUndo->StoreUndo(Bake.Asset, MakeUnique<FRefreshTrafficBounds>(true));
-        }
-    }
-}
 }
 
 bool WyBakeTrafficProxy(const FWyTrafficPaths& Paths, FText& Error)
 {
     TArray<FWyTrafficMeshPart> Parts;
     FTrafficBake Bake;
-    if (!WyGatherTrafficProxy(Paths, Parts, Error) || !PrepareBake(Paths.ProxyPackage, Parts, false, Bake, Error))
+    if (!WyGatherTrafficProxy(Paths, Parts, Error) || !PrepareBake(Paths.ProxyPackage, Parts, Bake, Error))
         return false;
-    CommitBakes(MakeArrayView(&Bake, 1), LOCTEXT("BakeProxy", "烘焙交通车辆代理网格体"));
-    return true;
-}
-
-bool WyBakeTrafficWheels(const FWyTrafficPaths& Paths, FText& Error)
-{
-    TArray<FWyTrafficMeshPart> Front, Rear;
-    FTrafficBake Bakes[2];
-    if (!WyGatherTrafficWheels(Paths, Front, Rear, Error)
-        || !PrepareBake(Paths.FrontWheelPackage, Front, true, Bakes[0], Error)
-        || !PrepareBake(Paths.RearWheelPackage, Rear, true, Bakes[1], Error))
-        return false;
-    CommitBakes(Bakes, LOCTEXT("BakeWheels", "烘焙交通车辆前后轮网格体"));
+    const FText TransactionName = LOCTEXT("BakeProxy", "烘焙交通车辆代理网格体");
+    if (!Bake.Asset)
+    {
+        // Build first so creation undo/redo keeps the complete asset and render data.
+        UPackage* Package = CreatePackage(*Paths.ProxyPackage);
+        Bake.Asset = NewObject<UStaticMesh>(Package, FName(*FPackageName::GetLongPackageAssetName(Paths.ProxyPackage)),
+            RF_Public | RF_Standalone | RF_Transactional);
+        WriteBake(Bake);
+        FScopedTransaction Transaction(TransactionName);
+        WyRegisterCreatedAsset(Bake.Asset, Bake.bWasPackageDirty);
+    }
+    else
+    {
+        FScopedTransaction Transaction(TransactionName);
+        Bake.Asset->SetFlags(RF_Transactional);
+        Bake.Asset->Modify();
+        // UE replays records backwards for Undo and forwards for Redo.
+        // Both callbacks need the restored bulk geometry in place first.
+        if (GUndo)
+            GUndo->StoreUndo(Bake.Asset, MakeUnique<FRefreshTrafficBounds>(false));
+        Bake.Asset->ModifyAllMeshDescriptions();
+        WriteBake(Bake);
+        if (GUndo)
+            GUndo->StoreUndo(Bake.Asset, MakeUnique<FRefreshTrafficBounds>(true));
+    }
     return true;
 }
 

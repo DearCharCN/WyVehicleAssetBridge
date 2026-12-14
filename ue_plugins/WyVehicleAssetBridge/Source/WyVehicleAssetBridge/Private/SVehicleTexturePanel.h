@@ -19,10 +19,10 @@ private:
     using FRowPtr = TSharedPtr<FWyVehicleTextureRow>;
 
     TSharedRef<SWidget> BuildTexturePage();
-    enum class ETrafficStep { Proxy, Wheels, Settings };
+    enum class ETrafficStep { Proxy, Settings };
     TSharedRef<SWidget> BuildTrafficPage();
     FReply RunTrafficStep(ETrafficStep Step);
-    void RefreshTrafficButtons();
+    void RefreshTrafficProxyButton();
     TSharedRef<ITableRow> GenerateRow(FRowPtr Item, const TSharedRef<STableViewBase>& OwnerTable);
     TSharedPtr<SWidget> OpenContextMenu();
     FReply Refresh();
@@ -38,7 +38,6 @@ private:
     FWyTrafficPaths TrafficPaths;
     FText TrafficResult;
     FText ProxyButtonText;
-    FText WheelsButtonText;
     bool bTrafficPage = false;
     bool bTrafficError = false;
     double NextFolderCheckTime = 0.0;

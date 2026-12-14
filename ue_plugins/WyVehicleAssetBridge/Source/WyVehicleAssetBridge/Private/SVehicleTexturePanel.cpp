@@ -193,7 +193,7 @@ void SWyVehicleTexturePanel::Tick(const FGeometry& AllottedGeometry, double Curr
         UpdateFromBrowser(false);
         if (bTrafficPage)
         {
-            RefreshTrafficButtons();
+            RefreshTrafficProxyButton();
         }
     }
 }
@@ -219,7 +219,7 @@ void SWyVehicleTexturePanel::UpdateFromBrowser(bool bForceRefresh)
         TrafficPaths = {};
         WyGetTrafficPaths(Root, TrafficPaths);
         TrafficResult = FText::GetEmpty();
-        RefreshTrafficButtons();
+        RefreshTrafficProxyButton();
         return;
     }
     List->ClearSelection();
