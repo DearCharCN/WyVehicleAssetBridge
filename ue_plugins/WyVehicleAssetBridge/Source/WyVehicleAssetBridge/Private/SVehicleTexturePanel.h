@@ -18,7 +18,10 @@ public:
 private:
     using FRowPtr = TSharedPtr<FWyVehicleTextureRow>;
 
+    enum class EPage { Textures, Traffic, Batch };
     TSharedRef<SWidget> BuildTexturePage();
+    TSharedRef<SWidget> BuildBatchPage();
+    FReply ReplaceVehicleMeshes();
     enum class ETrafficStep { Proxy, Settings };
     TSharedRef<SWidget> BuildTrafficPage();
     FReply RunTrafficStep(ETrafficStep Step);
@@ -38,7 +41,10 @@ private:
     FWyTrafficPaths TrafficPaths;
     FText TrafficResult;
     FText ProxyButtonText;
-    bool bTrafficPage = false;
+    EPage Page = EPage::Textures;
+    FText BatchSummary;
+    FText BatchDetails;
+    bool bBatchError = false;
     bool bTrafficError = false;
     double NextFolderCheckTime = 0.0;
 };

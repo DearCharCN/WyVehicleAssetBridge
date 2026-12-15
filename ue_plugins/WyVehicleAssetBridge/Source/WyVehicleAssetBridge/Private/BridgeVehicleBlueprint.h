@@ -24,7 +24,10 @@ struct FWyAxleMeshes
 };
 UStaticMesh* WyFindWheelPartAsset(const UBlueprint* Blueprint, const USkeletalMesh* BodyMesh,
                                   EWyWheelPart Part, int32 WheelIndex, FText& Reason);
+UClass* WyVehicleParentClass();
+UClass* WyResolveSyncedStaticMeshClass(FString& Error);
 bool WyIsVehicleBlueprint(const UBlueprint* Blueprint);
+bool WyReplaceVehicleStaticMeshes(FText& Summary, FText& Details);
 bool WyCanAddWheelPart(UBlueprint* Blueprint, EWyWheelPart Part, int32 WheelIndex, FText& Reason);
 bool WyAddWheelPart(UBlueprint* Blueprint, EWyWheelPart Part, int32 WheelIndex, FText& Reason);
 

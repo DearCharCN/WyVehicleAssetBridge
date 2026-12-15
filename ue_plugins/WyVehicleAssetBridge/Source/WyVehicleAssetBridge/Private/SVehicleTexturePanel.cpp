@@ -2,6 +2,7 @@
 
 #include "AssetThumbnail.h"
 #include "BridgeAssets.h"
+#include "BridgeVehicleBlueprint.h"
 #include "ContentBrowserItemPath.h"
 #include "ContentBrowserModule.h"
 #include "Framework/MultiBox/MultiBoxBuilder.h"
@@ -14,6 +15,7 @@
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SSegmentedControl.h"
 #include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/Layout/SWidgetSwitcher.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/SOverlay.h"
@@ -24,8 +26,6 @@
 
 namespace WyVehicleTexturePanel
 {
-    const FName TextureTabId(TEXT("WyVehicleAssetBridge.TextureAssignments"));
-    const FName TrafficTabId(TEXT("WyVehicleAssetBridge.TrafficAssets"));
     const FName MaterialColumn(TEXT("Material"));
     const FName ParameterColumn(TEXT("Parameter"));
     const FName TextureColumn(TEXT("Texture"));
@@ -110,19 +110,22 @@ void SWyVehicleTexturePanel::Construct(const FArguments& InArgs)
         SNew(SVerticalBox)
         + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left).Padding(8, 6, 8, 0)
         [
-            SNew(SSegmentedControl<FName>).Value(TextureTabId)
-            .OnValueChanged_Lambda([this](FName Tab) {
-                bTrafficPage = Tab == TrafficTabId;
-                UpdateFromBrowser(true);
+            SNew(SSegmentedControl<EPage>).Value(EPage::Textures)
+            .OnValueChanged_Lambda([this](EPage Tab) {
+                Page = Tab;
+                if (Page != EPage::Batch)
+                    UpdateFromBrowser(true);
             })
-            + SSegmentedControl<FName>::Slot(TextureTabId).Text(LOCTEXT("Tab", "贴图赋值到材质"))
-            + SSegmentedControl<FName>::Slot(TrafficTabId).Text(LOCTEXT("TrafficTab", "交通资产"))
+            + SSegmentedControl<EPage>::Slot(EPage::Textures).Text(LOCTEXT("Tab", "贴图赋值到材质"))
+            + SSegmentedControl<EPage>::Slot(EPage::Traffic).Text(LOCTEXT("TrafficTab", "交通资产"))
+            + SSegmentedControl<EPage>::Slot(EPage::Batch).Text(LOCTEXT("BatchTab", "批量处理工具（程序用）"))
         ]
         + SVerticalBox::Slot().FillHeight(1)
         [
-            SNew(SWidgetSwitcher).WidgetIndex_Lambda([this] { return bTrafficPage ? 1 : 0; })
+            SNew(SWidgetSwitcher).WidgetIndex_Lambda([this] { return static_cast<int32>(Page); })
             + SWidgetSwitcher::Slot()[ BuildTexturePage() ]
             + SWidgetSwitcher::Slot()[ BuildTrafficPage() ]
+            + SWidgetSwitcher::Slot()[ BuildBatchPage() ]
         ]
     ];
     UpdateFromBrowser(true);
@@ -187,11 +190,11 @@ void SWyVehicleTexturePanel::Tick(const FGeometry& AllottedGeometry, double Curr
 {
     SCompoundWidget::Tick(AllottedGeometry, CurrentTime, DeltaTime);
     // Switching the active content browser need not broadcast a folder change.
-    if (CurrentTime >= NextFolderCheckTime)
+    if (Page != EPage::Batch && CurrentTime >= NextFolderCheckTime)
     {
         NextFolderCheckTime = CurrentTime + .3;
         UpdateFromBrowser(false);
-        if (bTrafficPage)
+        if (Page == EPage::Traffic)
         {
             RefreshTrafficProxyButton();
         }
@@ -214,7 +217,7 @@ void SWyVehicleTexturePanel::UpdateFromBrowser(bool bForceRefresh)
         return;
     }
     VehicleRoot = Root;
-    if (bTrafficPage)
+    if (Page == EPage::Traffic)
     {
         TrafficPaths = {};
         WyGetTrafficPaths(Root, TrafficPaths);
@@ -230,6 +233,41 @@ void SWyVehicleTexturePanel::UpdateFromBrowser(bool bForceRefresh)
         WyVehicleTextures::Scan(VehicleRoot, Rows);
     }
     List->RequestListRefresh();
+}
+
+TSharedRef<SWidget> SWyVehicleTexturePanel::BuildBatchPage()
+{
+    return SNew(SBox).Padding(12)
+    [
+        SNew(SVerticalBox)
+        + SVerticalBox::Slot().AutoHeight().Padding(0, 4, 0, 10)
+        [
+            SNew(STextBlock).AutoWrapText(true).Text(LOCTEXT("BatchScope",
+                "扫描 /Game/Vehicle 下所有望月车辆蓝图，替换普通静态网格体组件并补齐或更新 LODSync。车身是唯一驱动，其余网格跟随。可整批撤销，检查后请手动保存。"))
+        ]
+        + SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Left)
+        [
+            SNew(SButton).ContentPadding(FMargin(12, 6))
+            .Text(LOCTEXT("ReplaceMeshes", "替换所有车辆蓝图的StaticMeshComponent为SyncedStaticMeshComponent"))
+            .OnClicked(this, &SWyVehicleTexturePanel::ReplaceVehicleMeshes)
+        ]
+        + SVerticalBox::Slot().AutoHeight().Padding(0, 12, 0, 6)
+        [
+            SNew(STextBlock).Text_Lambda([this] { return BatchSummary; }).AutoWrapText(true)
+            .ColorAndOpacity_Lambda([this] { return bBatchError ? FSlateColor(EStyleColor::Error) : FSlateColor::UseForeground(); })
+        ]
+        + SVerticalBox::Slot().FillHeight(1)
+        [
+            SNew(SScrollBox)
+            + SScrollBox::Slot()[ SNew(STextBlock).Text_Lambda([this] { return BatchDetails; }).AutoWrapText(true) ]
+        ]
+    ];
+}
+
+FReply SWyVehicleTexturePanel::ReplaceVehicleMeshes()
+{
+    bBatchError = !WyReplaceVehicleStaticMeshes(BatchSummary, BatchDetails);
+    return FReply::Handled();
 }
 
 TSharedRef<ITableRow> SWyVehicleTexturePanel::GenerateRow(FRowPtr Item, const TSharedRef<STableViewBase>& OwnerTable)

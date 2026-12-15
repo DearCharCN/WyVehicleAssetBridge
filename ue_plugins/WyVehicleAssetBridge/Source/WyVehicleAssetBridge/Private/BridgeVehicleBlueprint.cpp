@@ -1,5 +1,6 @@
 #include "BridgeVehicleBlueprint.h"
 #include "BridgeAssets.h"
+#include "BridgeVehicleLODSync.h"
 #include "BridgeWheelBindings.h"
 
 #include "Animation/AnimBlueprint.h"
@@ -23,7 +24,6 @@
 namespace
 {
 constexpr const TCHAR* WheelOptions[] = {TEXT("Front Wheel Options"), TEXT("Rear Wheel Options")};
-constexpr const TCHAR* VehicleParentPath = TEXT("/Script/UnrealSharp.WYAutomobileCS_C");
 
 // FGear and the managed vehicle class belong to the destination project. Resolving the
 // native defaults by reflection also lets the bridge editor module load in an empty project.
@@ -116,16 +116,16 @@ FName WheelComponentName(const FString& PartName, const FWyWheelBinding& Wheel)
     return FName(*FString::Printf(TEXT("%s_%s"), *PartName, Wheel.WheelBone));
 }
 
-bool AddWheelComponent(USimpleConstructionScript* SCS, USkeletalMeshComponent* Body, UStaticMesh* Mesh,
-                       EWyWheelPart Part, const FWyWheelBinding& Wheel, FString& Error)
+USCS_Node* AddWheelComponent(USimpleConstructionScript* SCS, UClass* VisualClass, USkeletalMeshComponent* Body, UStaticMesh* Mesh,
+                             EWyWheelPart Part, const FWyWheelBinding& Wheel, FString& Error)
 {
     const FName Name = WheelComponentName(WyStaticMeshPartName(Mesh->GetName()), Wheel);
-    USCS_Node* Node = SCS->CreateNode(UStaticMeshComponent::StaticClass(), Name);
+    USCS_Node* Node = SCS->CreateNode(VisualClass, Name);
     UStaticMeshComponent* Visual = Node ? Cast<UStaticMeshComponent>(Node->ComponentTemplate) : nullptr;
     if (!Visual)
     {
         Error = FString::Printf(TEXT("创建车轮可视组件 %s 失败。"), *Name.ToString());
-        return false;
+        return nullptr;
     }
     Visual->SetStaticMesh(Mesh);
     Visual->SetMobility(EComponentMobility::Movable);
@@ -138,6 +138,18 @@ bool AddWheelComponent(USimpleConstructionScript* SCS, USkeletalMeshComponent* B
     Node->SetParent(Body);
     Node->AttachToName = AttachmentBone(Part, Wheel);
     SCS->AddNode(Node);
+    return Node;
+}
+
+bool ConfigureLODSync(UBlueprint* Blueprint, FWyVehicleLODSync& Sync, FString& Error)
+{
+    if (!Sync.Prepare(Blueprint, false, Error))
+        return false;
+    if (!Sync.Apply(Blueprint))
+    {
+        Error = TEXT("无法创建或配置车辆 LODSyncComponent。");
+        return false;
+    }
     return true;
 }
 
@@ -204,13 +216,20 @@ bool HasWheelComponent(UBlueprintGeneratedClass* Class, const APawn* CDO, const 
 }
 
 bool ResolveWheelComponent(UBlueprint* Blueprint, EWyWheelPart Part, int32 WheelIndex,
-                           USkeletalMeshComponent*& Body, UStaticMesh*& Mesh, FText& Reason)
+                           UClass*& VisualClass, USkeletalMeshComponent*& Body, UStaticMesh*& Mesh, FText& Reason)
 {
     auto* Class = Blueprint ? Cast<UBlueprintGeneratedClass>(Blueprint->GeneratedClass) : nullptr;
     if (!Class || !WyIsVehicleBlueprint(Blueprint) ||
         !Blueprint->SimpleConstructionScript || WheelIndex < 0 || WheelIndex >= UE_ARRAY_COUNT(WyVehicleWheels))
     {
         Reason = INVTEXT("请选择可编辑的望月车辆蓝图和有效轮位。");
+        return false;
+    }
+    FString Error;
+    VisualClass = WyResolveSyncedStaticMeshClass(Error);
+    if (!VisualClass)
+    {
+        Reason = FText::FromString(Error);
         return false;
     }
     auto* CDO = Class->GetDefaultObject<APawn>();
@@ -264,31 +283,60 @@ bool MeasureTire(UStaticMesh* Tire, float& RadiusMeters, float& WidthMeters, FSt
 }
 } // namespace
 
+UClass* WyVehicleParentClass()
+{
+    return FindObject<UClass>(nullptr, TEXT("/Script/UnrealSharp.WYAutomobileCS_C"));
+}
+
+UClass* WyResolveSyncedStaticMeshClass(FString& Error)
+{
+    // WangYue is a project module, unavailable when packaging this editor plugin in isolation.
+    UClass* Class = FindObject<UClass>(nullptr, TEXT("/Script/WangYue.SyncedStaticMeshComponent"));
+    if (!Class || !Class->IsChildOf(UStaticMeshComponent::StaticClass()) ||
+        Class->HasAnyClassFlags(CLASS_Abstract | CLASS_Deprecated | CLASS_NewerVersionExists))
+    {
+        Error = TEXT("无法使用 SyncedStaticMeshComponent，请确认当前工程已加载包含该组件的 WangYue 模块。");
+        return nullptr;
+    }
+    return Class;
+}
+
 bool WyIsVehicleBlueprint(const UBlueprint* Blueprint)
 {
-    UClass* Parent = FindObject<UClass>(nullptr, VehicleParentPath);
+    UClass* Parent = WyVehicleParentClass();
     return Blueprint && Blueprint->ParentClass && Parent && Blueprint->ParentClass->IsChildOf(Parent);
 }
 
 bool WyCanAddWheelPart(UBlueprint* Blueprint, EWyWheelPart Part, int32 WheelIndex, FText& Reason)
 {
+    UClass* VisualClass = nullptr;
     USkeletalMeshComponent* Body = nullptr;
     UStaticMesh* Mesh = nullptr;
-    return ResolveWheelComponent(Blueprint, Part, WheelIndex, Body, Mesh, Reason);
+    return ResolveWheelComponent(Blueprint, Part, WheelIndex, VisualClass, Body, Mesh, Reason);
 }
 
 bool WyAddWheelPart(UBlueprint* Blueprint, EWyWheelPart Part, int32 WheelIndex, FText& Reason)
 {
+    UClass* VisualClass = nullptr;
     USkeletalMeshComponent* Body = nullptr;
     UStaticMesh* Mesh = nullptr;
-    if (!ResolveWheelComponent(Blueprint, Part, WheelIndex, Body, Mesh, Reason))
+    if (!ResolveWheelComponent(Blueprint, Part, WheelIndex, VisualClass, Body, Mesh, Reason))
         return false;
+    const bool bWasDirty = Blueprint->GetPackage()->IsDirty();
     FScopedTransaction Transaction(INVTEXT("创建载具车轮组件"));
     Blueprint->Modify();
     FString Error;
-    if (!AddWheelComponent(Blueprint->SimpleConstructionScript, Body, Mesh, Part, WyVehicleWheels[WheelIndex], Error))
+    USCS_Node* Added = AddWheelComponent(Blueprint->SimpleConstructionScript, VisualClass, Body, Mesh, Part, WyVehicleWheels[WheelIndex], Error);
+    FWyVehicleLODSync Sync;
+    if (!Added || !ConfigureLODSync(Blueprint, Sync, Error))
     {
+        if (Added)
+        {
+            Blueprint->SimpleConstructionScript->RemoveNode(Added);
+            Added->ComponentTemplate->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty);
+        }
         Transaction.Cancel();
+        Blueprint->GetPackage()->SetDirtyFlag(bWasDirty);
         Reason = FText::FromString(Error);
         return false;
     }
@@ -298,7 +346,7 @@ bool WyAddWheelPart(UBlueprint* Blueprint, EWyWheelPart Part, int32 WheelIndex, 
 
 UClass* WyResolveVehicleParent(FString& Error)
 {
-    UClass* Parent = FindObject<UClass>(nullptr, VehicleParentPath);
+    UClass* Parent = WyVehicleParentClass();
     UClass* FGearVehicle = FindObject<UClass>(nullptr, TEXT("/Script/FGearPlugin.FGearVehicle"));
     if (!Parent || !FGearVehicle || !Parent->IsChildOf(FGearVehicle) || !FKismetEditorUtilities::CanCreateBlueprintOfClass(Parent))
     {
@@ -306,7 +354,7 @@ UClass* WyResolveVehicleParent(FString& Error)
         return nullptr;
     }
     FVehicleDefaults Defaults;
-    return Defaults.Read(Parent, Error) ? Parent : nullptr;
+    return Defaults.Read(Parent, Error) && WyResolveSyncedStaticMeshClass(Error) ? Parent : nullptr;
 }
 
 bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, USkeletalMesh* Mesh,
@@ -320,6 +368,9 @@ bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, 
         Error = TEXT("车辆蓝图需要已生成的车身、轮毂、胎皮和使用同一骨骼的动画蓝图。");
         return false;
     }
+    UClass* VisualClass = WyResolveSyncedStaticMeshClass(Error);
+    if (!VisualClass)
+        return false;
     const FReferenceSkeleton& Skeleton = Mesh->GetRefSkeleton();
     for (const FWyWheelBinding& Wheel : WyVehicleWheels)
         for (const TCHAR* Bone : {Wheel.WheelBone, Wheel.BrakeBone})
@@ -358,16 +409,19 @@ bool WyCreateVehicleBlueprint(UPackage* Outer, FName Name, UClass* ParentClass, 
     for (const FWyWheelBinding& Wheel : WyVehicleWheels)
     {
         const auto& Axle = Wheel.bFront ? Front : Rear;
-        if (!AddWheelComponent(SCS, Defaults.Mesh, Axle.Hub, EWyWheelPart::Hub, Wheel, Error) ||
-            !AddWheelComponent(SCS, Defaults.Mesh, Axle.Tire, EWyWheelPart::Tire, Wheel, Error) ||
-            (Axle.Brake && !AddWheelComponent(SCS, Defaults.Mesh, Axle.Brake, EWyWheelPart::Brake, Wheel, Error)))
+        if (!AddWheelComponent(SCS, VisualClass, Defaults.Mesh, Axle.Hub, EWyWheelPart::Hub, Wheel, Error) ||
+            !AddWheelComponent(SCS, VisualClass, Defaults.Mesh, Axle.Tire, EWyWheelPart::Tire, Wheel, Error) ||
+            (Axle.Brake && !AddWheelComponent(SCS, VisualClass, Defaults.Mesh, Axle.Brake, EWyWheelPart::Brake, Wheel, Error)))
             return false;
     }
 
+    FWyVehicleLODSync Sync;
+    if (!ConfigureLODSync(OutBlueprint, Sync, Error))
+        return false;
     FKismetEditorUtilities::CompileBlueprint(OutBlueprint, EBlueprintCompileOptions::SkipSave | EBlueprintCompileOptions::SkipGarbageCollection);
-    if (!OutBlueprint->GeneratedClass || OutBlueprint->Status == BS_Error)
+    if (!OutBlueprint->GeneratedClass || OutBlueprint->Status == BS_Error || !Sync.Matches(OutBlueprint))
     {
-        Error = FString::Printf(TEXT("车辆蓝图 %s 编译失败，请查看 UE 的蓝图编译日志。"), *Name.ToString());
+        Error = FString::Printf(TEXT("车辆蓝图 %s 编译或 LOD 同步配置校验失败，请查看 UE 的蓝图编译日志。"), *Name.ToString());
         return false;
     }
     // Compiling the SCS reinstantiates the generated CDO. Write the inherited

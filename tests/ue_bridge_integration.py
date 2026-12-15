@@ -126,10 +126,20 @@ def bridge_test_tick(delta):
                                           for opt in car.get_components_by_class(unreal.FGearWheelOptions)}
                 body_mesh = next(c for c in car.get_components_by_class(unreal.SkeletalMeshComponent)
                                  if c.get_name() == "Mesh Component")
+                controllers = car.get_components_by_class(unreal.LODSyncComponent)
+                assert len(controllers) == 1, controllers
+                sync = controllers[0]
+                response["lod_auto"] = [sync.get_editor_property(prop) for prop in ("NumLODs", "ForcedLOD", "MinLOD")]
+                response["lod_components"] = sorted(
+                    [str(entry.get_editor_property("Name")), entry.get_editor_property("SyncOption").name]
+                    for entry in sync.get_editor_property("ComponentsToSync"))
+                response["registered_lod_meshes"] = sorted(
+                    line.split(" : ", 1)[0] for line in sync.get_lod_sync_debug_text().splitlines())
                 anim_class = body_mesh.get_editor_property("anim_class")
                 response["anim_class"] = anim_class.get_path_name() if anim_class else None
                 response["attachments"] = {}
                 response["wheel_components"] = {}
+                response["wheel_component_classes"] = {}
                 response["wheel_socket_transforms"] = {}
                 for component in car.get_components_by_class(unreal.StaticMeshComponent):
                     asset = component.get_editor_property("static_mesh")
@@ -137,6 +147,7 @@ def bridge_test_tick(delta):
                         response["attachments"][component.get_name()] = [
                             asset.get_name(), str(component.get_attach_socket_name()), component.get_attach_parent() == body_mesh]
                     if re.fullmatch(r"(?:(?:Hub|Tire)[FB]?_[0-9]{4}|Brake[FRB])_D_Wheel[FB][LR]", component.get_name()):
+                        response["wheel_component_classes"][component.get_name()] = component.get_class().get_path_name()
                         response["wheel_components"][component.get_name()] = [
                             asset.get_path_name() if asset else None, str(component.get_attach_socket_name()),
                             component.get_attach_parent() == body_mesh]
@@ -781,6 +792,15 @@ def check_blueprint_creation(session):
             channels[wheel] = ["Rotation"]
             channels[brake] = ["Translation"]
         check(driving["wheel_components"] == attachments, f"Wheel components or sockets differ: {driving['wheel_components']}")
+        check(driving["wheel_component_classes"] == {
+            name: "/Script/WangYue.SyncedStaticMeshComponent" for name in attachments
+        }, f"Unexpected wheel component classes: {driving['wheel_component_classes']}")
+        check(driving["lod_auto"] == [-1, -1, 0], f"Unexpected LOD limits: {driving['lod_auto']}")
+        expected_sync = [["Mesh Component", "DRIVE"]] + [[name, "PASSIVE"] for name in attachments]
+        check(driving["lod_components"] == sorted(expected_sync),
+              f"Unexpected vehicle LOD drivers or followers: {driving['lod_components']}")
+        check(driving["registered_lod_meshes"] == sorted(entry[0] for entry in expected_sync),
+              f"LODSync did not register every mesh: {driving['registered_lod_meshes']}")
         for component_name in attachments:
             rotation = [0, 0, 1, 0] if component_name.endswith("L") else [0, 0, 0, 1]
             near(driving["wheel_socket_transforms"][component_name],
