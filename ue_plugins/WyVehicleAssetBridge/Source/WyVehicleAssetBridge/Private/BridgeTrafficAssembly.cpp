@@ -92,8 +92,8 @@ FMounts ReadMounts(UBlueprintGeneratedClass* Class, const AActor* CDO)
 TOptional<EWyWheelPart> WheelRole(const FString& PartName)
 {
     const FString Base = WyVehiclePartBase(WyStaticMeshPartName(PartName));
-    if (Base == TEXT("Hub")) return EWyWheelPart::Hub;
-    if (Base == TEXT("Tire")) return EWyWheelPart::Tire;
+    if (WyIsHubBase(Base)) return EWyWheelPart::Hub;
+    if (WyIsTireBase(Base)) return EWyWheelPart::Tire;
     if (Base == TEXT("BrakeF") || Base == TEXT("BrakeR") || Base == TEXT("BrakeB")) return EWyWheelPart::Brake;
     return {};
 }
