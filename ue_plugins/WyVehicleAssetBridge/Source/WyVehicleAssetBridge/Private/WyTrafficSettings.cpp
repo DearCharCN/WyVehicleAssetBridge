@@ -3,6 +3,7 @@
 #include "BlueprintEditorSettings.h"
 #include "BridgeAssets.h"
 #include "BridgeTrafficAssembly.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "Engine/Blueprint.h"
 #include "Engine/DataAsset.h"
 #include "Engine/SkeletalMesh.h"
@@ -138,6 +139,23 @@ bool WyTrafficSettings::Apply(const FWyTrafficPaths& Paths, FText& Result)
     {
         Result = FText::Format(LOCTEXT("WrongHighActor", "HighActor 需要 {0} 的子类，请检查车辆蓝图 {1} 的父类和编译状态。"),
                                FText::FromString(HighField->MetaClass->GetPathName()), FText::FromString(Paths.BlueprintPackage));
+        return false;
+    }
+
+    // Check the actual HighActor mesh even when the table has no legacy VehicleMesh field.
+    // A component override does not set the skeletal mesh asset's own Physics Asset.
+    const auto* Body = Cast<USkeletalMeshComponent>(HighBP->GeneratedClass->GetDefaultSubobjectByName(TEXT("Mesh Component")));
+    const USkeletalMesh* BodyMesh = Body ? Body->GetSkeletalMeshAsset() : nullptr;
+    if (!BodyMesh)
+    {
+        Result = FText::Format(LOCTEXT("MissingBodyMesh", "车辆蓝图 {0} 的 Mesh Component 缺少车身骨骼网格体，无法写入配表。"),
+                               FText::FromString(HighBP->GetName()));
+        return false;
+    }
+    if (!BodyMesh->GetPhysicsAsset())
+    {
+        Result = FText::Format(LOCTEXT("MissingBodyPhysics", "车辆蓝图 {0} 使用的骨骼网格体 {1} 未引用物理资产。请在该网格体中设置 Physics Asset 后再写入配表。"),
+                               FText::FromString(HighBP->GetName()), FText::FromString(BodyMesh->GetPathName()));
         return false;
     }
 

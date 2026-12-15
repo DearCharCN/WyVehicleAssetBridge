@@ -68,7 +68,7 @@ TSharedRef<SWidget> SWyVehicleTexturePanel::BuildTrafficPage()
         TAttribute<FText>::CreateLambda([this] { return FText::FromString(FPackageName::GetShortName(TrafficPaths.ProxyPackage)); }),
         TAttribute<FText>::CreateLambda([this] { return ProxyButtonText; }));
     AddStep(ETrafficStep::Settings, 2, LOCTEXT("Configure", "2. 配置交通车辆"),
-        LOCTEXT("SettingsDescription", "在 Vehicles 中按车型名新增或更新条目。HighActor 使用车辆蓝图，LowActor 使用交通代理蓝图（缺少时创建），ProxyMesh 使用第一步的整车网格。"),
+        LOCTEXT("SettingsDescription", "车身骨骼网格体须引用物理资产。在 Vehicles 中按车型名新增或更新条目。HighActor 使用车辆蓝图，LowActor 使用交通代理蓝图（缺少时创建），ProxyMesh 使用第一步的整车网格。"),
         FText::FromString(TEXT("DA_WYTrafficSettings / Vehicles")), LOCTEXT("Apply", "写入配表"));
 
     return SNew(SBox).Padding(8)

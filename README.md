@@ -117,6 +117,8 @@ UE 5.8.4 自带的骨骼网格刷色工具提交笔划时，会把整个 LOD 的
 | 烘焙整车静态网格 | 点击 **创建网格体** 或 **更新网格体**，按车辆蓝图的参考姿势合并车身与四个车轮上装配的部件。每个部件独立选取 LOD3，缺少时依次取 LOD2、LOD1、LOD0。输出为 `StaticMesh/SM_SportsCar106_Traffic_LOD3`。 |
 | 配置交通车辆 | 点击 **写入配表**，在 `/Game/WorldLogic/Traffic/DA_WYTrafficSettings` 的 `Vehicles` 中新增或更新同名车型。`HighActor` 使用车型目录下的 `Blueprint/BP_SportsCar106`，`ProxyMesh` 使用第一步的整车网格。若配表中有 `VehicleMesh` 字段，也会填入该车型的车身骨骼网格。 |
 
+写入前，工具会检查车辆蓝图的 `Mesh Component` 实际使用的车身骨骼网格体。请在该网格体上设置 **Physics Asset**，仅设置组件的 **Physics Asset Override** 无法通过检查。缺少网格体或物理资产时，工具会提示原因，保留原表并跳过代理蓝图的创建。第一步烘焙不受影响。
+
 `LowActor` 使用 `/Game/WorldLogic/Traffic/Vehicles/BP_Traffic_SportsCar106_Proxy`。写入配表时会复用已有的代理蓝图，缺少时会以 `WYTrafficProxyCS` 为父类创建。
 
 每步的改动都支持在 UE 中撤销、重做。确认结果后，使用编辑器的保存操作写入资产。
