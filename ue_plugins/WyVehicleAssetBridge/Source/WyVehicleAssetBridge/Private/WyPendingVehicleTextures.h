@@ -4,8 +4,8 @@
 #include "UObject/SoftObjectPath.h"
 #include "WyPendingVehicleTextures.generated.h"
 
-// Native material parameters require UTexture objects. Keep a record of the
-// expected paths that were missing at creation for artists to consult later.
+// Legacy reader for material instances created by older bridge versions.
+// Do not attach this object to materials. Texture assignment derives paths from asset names.
 UCLASS(DisplayName = "望月载具材质贴图路径")
 class UWyPendingVehicleTextures final : public UAssetUserData
 {

@@ -347,12 +347,10 @@ def bridge_test_tick(delta):
                             tex = unreal.MaterialEditingLibrary.get_material_instance_texture_parameter_value(obj, param)
                             effective[param] = tex.get_outermost().get_path_name() if tex else None
                         response["instances"][path]["effective"] = effective
-                        pending = {}
-                        for user_data in obj.get_editor_property("asset_user_data"):
-                            if user_data and user_data.get_class().get_name() == "WyPendingVehicleTextures":
-                                for param, soft_path in user_data.get_editor_property("PendingTextures").items():
-                                    pending[str(param)] = str(soft_path.export_text())
-                        response["instances"][path]["pending"] = pending
+                        response["instances"][path]["bridge_data"] = [
+                            item.get_class().get_path_name() for item in obj.get_editor_property("asset_user_data")
+                            if item and item.get_class().get_path_name().startswith("/Script/WyVehicleAssetBridge.")
+                        ]
                 else:
                     response["instances"][path] = None
         elif command == "EDIT_MESH_SLOTS":
@@ -1288,14 +1286,13 @@ def check_vehicle_material_textures(session, root):
         check(seat_mi["textures"] == {"Color_Tex": texture(seat, "D")} and
               seat_mi["effective"] == {"Color_Tex": texture(seat, "D"), "M_Tex": default_texture, "Normal_Tex": default_texture},
               f"Partial texture set selected wrong assets: {seat_mi}")
-        missing = {k: texture(seat, suffix) for k, suffix in parameters.items() if k != "Color_Tex"}
-        check(seat_mi["pending"] == {k: p + "." + p.rsplit("/", 1)[1] for k, p in missing.items()},
-              f"Missing references were not retained by exact object path: {seat_mi}")
+        for part in targets:
+            check(not state[instance(part)]["bridge_data"], f"Bridge metadata in material {part}: {state[instance(part)]}")
         check(state[instance(authored)]["textures"] == {"Color_Tex": donor} and state[instance(authored)]["parameters"]["BridgeWear"] == .375,
               "Bridge replaced an artist's existing overrides")
         for part, master in zip(special, ("M_Vehicle_CarPaintWY_Master", "M_Vehicle_Glass_Master", "M_Vehicle_CarbonFiber_Master")):
             mi = state[instance(part)]
-            check(mi["parent"] == "/Game/Material/Vehicle/" + master and not mi["textures"] and not mi["pending"],
+            check(mi["parent"] == "/Game/Material/Vehicle/" + master and not mi["textures"],
                   f"Non-PBR received texture configuration: {mi}")
         session.command("UNDO")
         undone = inspect(targets)

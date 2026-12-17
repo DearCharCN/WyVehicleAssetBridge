@@ -1,5 +1,4 @@
 #include "BridgeMaterials.h"
-#include "WyPendingVehicleTextures.h"
 #include "Engine/Texture2D.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Misc/PackageName.h"
@@ -175,20 +174,11 @@ void WyCreatePlannedVehicleMaterials(FWyVehicleMaterialPlan& Plan, TArray<UObjec
         const FName AssetName(*FPackageName::GetLongPackageAssetName(Entry.Package));
         auto* Instance = NewObject<UMaterialInstanceConstant>(Package, AssetName, RF_Public | RF_Standalone | RF_Transactional);
         Instance->SetParentEditorOnly(Entry.Parent, false);
-        UWyPendingVehicleTextures* Pending = nullptr;
+        // Missing maps inherit the parent value. The assignment panel resolves paths again when needed.
         for (const auto& Channel : Entry.PbrTextures)
         {
             if (UTexture2D* Texture = WyVehiclePbr::FindTexture(Channel.Value))
                 Instance->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(Channel.Key), Texture);
-            else
-            {
-                if (!Pending)
-                {
-                    Pending = NewObject<UWyPendingVehicleTextures>(Instance, NAME_None, RF_Transactional);
-                    Instance->AddAssetUserData(Pending);
-                }
-                Pending->PendingTextures.Add(Channel.Key, Channel.Value);
-            }
         }
         Instance->PostEditChange();
         Entry.Material = Instance;
