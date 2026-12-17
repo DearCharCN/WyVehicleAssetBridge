@@ -61,9 +61,16 @@ UE 底栏显示 **未连接**、**Max已连接** 或当前连接数。点击小�
 
 在同一菜单选择 **打开载具预览器**，工程的载具预览器会自动选中当前车辆蓝图。只读蓝图也可以预览。未安装桥接插件时，可在 **WY 生产管线 → 车辆 → 模块工作区 → 载具预览器** 中打开预览器，再选择车辆。
 
-在同一菜单点击 **创建灯光**，可以一次补齐左右前大灯。工具读取当前蓝图的 `Mesh Component`，复用已有的 `fx_HeadL` 和 `fx_HeadR`。缺少插槽时，优先在 `D_Headlight_L` 和 `D_Headlight_R` 上创建零偏移、零旋转的插槽。缺少专用灯骨时，工具从 LOD0 的灯罩网格估算灯位。请在俯视和侧视图中核对坐标，必要时输入位置（厘米），确认后挂到 `Body` 骨骼。共用骨架的车型会将估算的插槽保存在各自的骨骼网格上。取消预览不会写入资产。
+在同一菜单点击 **创建灯光**，可以一次补齐左右前大灯和挂在各自灯下的光晕。工具读取当前蓝图的 `Mesh Component`，复用已有的 `fx_HeadL` 和 `fx_HeadR`。缺少插槽时，优先在 `D_Headlight_L` 和 `D_Headlight_R` 上创建零偏移、零旋转的插槽。缺少专用灯骨时，工具从 LOD0 的灯罩网格估算插槽位置。请在俯视和侧视图中核对坐标，必要时输入位置（厘米），确认后挂到 `Body` 骨骼。共用骨架的车型会将估算的插槽保存在各自的骨骼网格上。取消预览不会写入资产。
 
-新建的 `HeadLight_L` 和 `HeadLight_R` 是可移动聚光灯，跟随对应插槽，带有 `WY.Light.Head` 标签。默认使用 `/Game/Vehicle/CommonVH/IES/IES_SportCar`、32 lm、sRGB `#D0E7FF`、衰减半径 1500 cm、内外锥角 15° / 35° 和体积散射强度 0.25。工具保留已有灯光的手调参数，配置完整后菜单置灰。可按一次 **Ctrl+Z** 撤销本次创建。按完成提示手动保存改动的蓝图、骨架或骨骼网格。
+新组件采用 `BP_SportsCar106` 的默认配置。两盏可移动聚光灯都带有 `WY.Light.Head` 标签，使用 `/Game/Vehicle/CommonVH/IES/IES_CarLight_01`、30 lm、sRGB `#F3F7FF`、内外锥角 15° / 35° 和体积散射强度 0.25。灯光相对插槽偏移约 (4.732, 0, 0.486) cm，俯仰角为 -3°。
+
+| 前大灯 | 衰减半径 | 镜面反射倍率 | 光晕子组件 | 光晕相对灯光的偏移（cm） |
+|---|---:|---:|---|---|
+| `HeadLight_L` | 1000 cm | 0.03 | `Flare_L` | (-3.779, -0.745, -0.458) |
+| `HeadLight_R` | 500 cm | 0.05 | `Flare_R` | (-3.779, 0.745, -0.458) |
+
+光晕为可移动的 `MaterialBillboardComponent`，使用 `/Game/Vehicle/CommonVH/MaterialInstance/MI_HeadLightFlare`，俯仰角为 -90°，世界空间尺寸为 20 × 300 cm。已有灯光时可以单独补齐缺少的光晕，工具保留已有组件的手调参数。配置完整后菜单置灰。可按一次 **Ctrl+Z** 撤销本次创建。按完成提示手动保存改动的蓝图、骨架或骨骼网格。
 
 新建的动画蓝图按轮位读取 FGear 车轴数据。每个轮位的位移始终驱动 `D_Brake`，旋转始终驱动 `D_Wheel`。首次创建支持在 UE 一次撤销，由使用者手动保存资产。
 
@@ -266,6 +273,8 @@ powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File tests\environment_s
 测试使用隔离的临时包和假编译器，覆盖路径配置、源码版本与按钮状态、增量发布、编译失败和部署回滚。
 
 在望月工程运行 UE 自动化测试 `WyVehicleAssetBridge.VehiclePreview.Menu`，可检查蓝图编辑器的图表、类默认值两种工具栏、车型过滤和入口唯一性。普通测试不会切换车辆。单独启动测试编辑器并同时传入 `-unattended -WYPreviewIsolatedTest`，测试会执行 **打开载具预览器** 菜单，验证预览世界新增了当前蓝图 `BP_SportsCar106` 的临时实例，随后关闭预览页签。
+
+在望月工程运行 UE 自动化测试 `WyVehicleAssetBridge.Headlights.SportsCar106`，可在临时车辆蓝图中创建前大灯和光晕，对照 `BP_SportsCar106` 检查默认参数和组件层级，并验证重复执行和单侧补建。
 
 真实 UE 桥接回归需先编译 UE 插件（`publish -Target UE -BuildOnly`），再运行：
 

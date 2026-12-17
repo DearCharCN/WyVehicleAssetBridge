@@ -4,6 +4,7 @@
 
 #include "Animation/Skeleton.h"
 #include "AssetRegistry/AssetRegistryModule.h"
+#include "Components/MaterialBillboardComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SpotLightComponent.h"
 #include "Engine/Blueprint.h"
@@ -15,6 +16,7 @@
 #include "Engine/TextureLightProfile.h"
 #include "GameFramework/Pawn.h"
 #include "Kismet2/BlueprintEditorUtils.h"
+#include "Materials/MaterialInterface.h"
 #include "ScopedTransaction.h"
 #include "UObject/Package.h"
 
@@ -22,28 +24,36 @@ namespace WyHeadlights
 {
 const FName HeadTag(TEXT("WY.Light.Head"));
 const FName BodyBone(TEXT("Body"));
-constexpr const TCHAR* ProfilePath = TEXT("/Game/Vehicle/CommonVH/IES/IES_SportCar.IES_SportCar");
+constexpr const TCHAR* ProfilePath = TEXT("/Game/Vehicle/CommonVH/IES/IES_CarLight_01.IES_CarLight_01");
+constexpr const TCHAR* FlarePath = TEXT("/Game/Vehicle/CommonVH/MaterialInstance/MI_HeadLightFlare.MI_HeadLightFlare");
 
 struct FSide
 {
     FName Variable;
     FName Socket;
     FName Bone;
+    FName FlareName;
+    float Radius;
+    float Specular;
+    double FlareY;
     USCS_Node* Node = nullptr;
     USpotLightComponent* Light = nullptr;
+    bool bHasFlare = false;
     bool bAttach = false;
     bool bAddSocket = false;
     bool bPlace = false;
 
     bool NeedsTag() const { return Light && !Light->ComponentHasTag(HeadTag); }
-    bool NeedsEdit() const { return !Light || bAttach || NeedsTag(); }
+    bool NeedsLightEdit() const { return !Light || bAttach || NeedsTag(); }
+    bool NeedsEdit() const { return NeedsLightEdit() || !bHasFlare; }
 };
 
 struct FPlan
 {
+    // BP_SportsCar106 uses different attenuation and specular settings on each side.
     FSide Sides[2] = {
-        { TEXT("HeadLight_L"), TEXT("fx_HeadL"), TEXT("D_Headlight_L") },
-        { TEXT("HeadLight_R"), TEXT("fx_HeadR"), TEXT("D_Headlight_R") }
+        { TEXT("HeadLight_L"), TEXT("fx_HeadL"), TEXT("D_Headlight_L"), TEXT("Flare_L"), 1000.f, .03f, -0.744906939 },
+        { TEXT("HeadLight_R"), TEXT("fx_HeadR"), TEXT("D_Headlight_R"), TEXT("Flare_R"),  500.f, .05f,  0.744906939 }
     };
     USkeletalMeshComponent* Body = nullptr;
     USkeletalMesh* Mesh = nullptr;
@@ -51,6 +61,7 @@ struct FPlan
 
     bool NeedsPlacement() const { return Sides[0].bPlace || Sides[1].bPlace; }
     bool NeedsProfile() const { return !Sides[0].Light || !Sides[1].Light; }
+    bool NeedsFlareMaterial() const { return !Sides[0].bHasFlare || !Sides[1].bHasFlare; }
 
     bool Read(UBlueprint* BP, FText& Reason);
 };
@@ -74,9 +85,29 @@ bool FPlan::Read(UBlueprint* BP, FText& Reason)
         return false;
     }
 
-    // Recognize renamed lights by their mount. Never edit a parent Blueprint from a child.
-    auto Inspect = [&](UActorComponent* Component, FName Name, FName Mount, bool bOnBody, USCS_Node* LocalNode)
+    // A child may precede its parent in the SCS or inherit it from another Blueprint.
+    struct FBillboard
     {
+        FName Name;
+        UMaterialBillboardComponent* Component;
+        USceneComponent* Parent;
+    };
+    TArray<FBillboard> Billboards;
+    auto Inspect = [&](UActorComponent* Component, FName Name, FName Mount, bool bOnBody, USCS_Node* Node)
+    {
+        if (auto* Billboard = Cast<UMaterialBillboardComponent>(Component))
+        {
+            USceneComponent* Parent = Billboard->GetAttachParent();
+            if (Node)
+            {
+                USCS_Node* ParentNode = Node->GetSCS()->FindParentNode(Node);
+                Parent = ParentNode ? Cast<USceneComponent>(ParentNode->GetActualComponentTemplate(Class))
+                                    : Node->GetParentComponentTemplate(Class);
+            }
+            Billboards.Add({Name, Billboard, Parent});
+        }
+
+        // Recognize renamed lights by their mount. Never edit a parent Blueprint from a child.
         USpotLightComponent* Spot = Cast<USpotLightComponent>(Component);
         for (FSide& Side : Sides)
         {
@@ -87,10 +118,10 @@ bool FPlan::Read(UBlueprint* BP, FText& Reason)
                 Reason = FText::Format(INVTEXT("请检查 {0} 的名称、类型、父节点或重复挂接。"), FText::FromName(Name));
                 return false;
             }
-            Side.Node = LocalNode;
+            Side.Node = Node;
             Side.Light = Spot;
             Side.bAttach = Mount != Side.Socket;
-            if (Side.NeedsEdit() && !LocalNode)
+            if (Side.NeedsLightEdit() && (!Node || Node->GetSCS() != BP->SimpleConstructionScript))
             {
                 Reason = FText::Format(INVTEXT("请在父蓝图中补齐 {0} 的挂点或标签。"), FText::FromName(Name));
                 return false;
@@ -126,8 +157,7 @@ bool FPlan::Read(UBlueprint* BP, FText& Reason)
             const bool bOnBody = SCS->GetRootNodes().Contains(Node) &&
                 (Node->GetParentComponentTemplate(Class) == Body ||
                  (Node->ParentComponentOrVariableName.IsNone() && CDO->GetRootComponent() == Body));
-            if (!Inspect(Node->GetActualComponentTemplate(Class), Node->GetVariableName(), Node->AttachToName,
-                         bOnBody, SCS == BP->SimpleConstructionScript ? Node : nullptr))
+            if (!Inspect(Node->GetActualComponentTemplate(Class), Node->GetVariableName(), Node->AttachToName, bOnBody, Node))
                 return false;
         }
     }
@@ -136,6 +166,28 @@ bool FPlan::Read(UBlueprint* BP, FText& Reason)
     const FReferenceSkeleton& Ref = Mesh->GetRefSkeleton();
     for (FSide& Side : Sides)
     {
+        for (const FBillboard& Billboard : Billboards)
+        {
+            const bool bOnLight = Side.Light && Billboard.Parent == Side.Light;
+            if (Billboard.Name != Side.FlareName &&
+                !(bOnLight && Billboard.Component->Elements.ContainsByPredicate([](const FMaterialSpriteElement& Element)
+                {
+                    return Element.Material && Element.Material->GetPathName() == FlarePath;
+                })))
+                continue;
+            if (!bOnLight || Side.bHasFlare)
+            {
+                Reason = FText::Format(INVTEXT("请检查 {0} 的父灯或重复挂接。"), FText::FromName(Billboard.Name));
+                return false;
+            }
+            Side.bHasFlare = true;
+        }
+        if (!Side.bHasFlare && BP->SimpleConstructionScript->GenerateNewComponentName(
+                UMaterialBillboardComponent::StaticClass(), Side.FlareName) != Side.FlareName)
+        {
+            Reason = FText::Format(INVTEXT("名称 {0} 已被占用，请检查蓝图变量或组件类型。"), FText::FromName(Side.FlareName));
+            return false;
+        }
         if (!Side.Light && BP->SimpleConstructionScript->GenerateNewComponentName(USpotLightComponent::StaticClass(), Side.Variable) != Side.Variable)
         {
             Reason = FText::Format(INVTEXT("名称 {0} 已被占用，请检查蓝图变量。"), FText::FromName(Side.Variable));
@@ -155,22 +207,23 @@ bool FPlan::Read(UBlueprint* BP, FText& Reason)
         bChanged |= Side.bAddSocket || Side.NeedsEdit();
     }
     if (!bChanged)
-        Reason = INVTEXT("左右前大灯、挂点和控制标签已配置。");
+        Reason = INVTEXT("左右前大灯、光晕、挂点和控制标签已配置。");
     else if (NeedsPlacement())
         Reason = INVTEXT("缺少专用头灯骨骼，将预览并确认车身上的灯位。");
     return bChanged;
 }
 
-void SetDefaults(USpotLightComponent* Light, UTextureLightProfile* Profile)
+void SetDefaults(USpotLightComponent* Light, const FSide& Side, UTextureLightProfile* Profile)
 {
     // Saved SportsCar106 settings. Lighting caches this peak at runtime and fades it by tag.
     Light->SetMobility(EComponentMobility::Movable);
-    Light->SetRelativeTransform(FTransform::Identity);
+    Light->SetRelativeLocationAndRotation(FVector(4.732262, 0., 0.485701568), FRotator(-3., 0., 0.));
     Light->SetUseInverseSquaredFalloff(true);
     Light->SetIntensityUnits(ELightUnits::Lumens);
-    Light->SetIntensity(32.f);
-    Light->SetLightFColor(FColor(208, 231, 255));
-    Light->SetAttenuationRadius(1500.f);
+    Light->SetIntensity(30.f);
+    Light->SetLightFColor(FColor(243, 247, 255));
+    Light->SetAttenuationRadius(Side.Radius);
+    Light->SetSpecularScale(Side.Specular);
     Light->SetInnerConeAngle(15.f);
     Light->SetOuterConeAngle(35.f);
     Light->SetCastShadows(true);
@@ -180,6 +233,14 @@ void SetDefaults(USpotLightComponent* Light, UTextureLightProfile* Profile)
     Light->SetUseIESBrightness(false);
     Light->SetIESBrightnessScale(1.f);
     Light->ComponentTags.AddUnique(HeadTag);
+}
+
+void SetFlareDefaults(UMaterialBillboardComponent* Flare, const FSide& Side, UMaterialInterface* Material)
+{
+    // Relative to the spot light, not the mesh socket. Both sizes are in world units.
+    Flare->SetMobility(EComponentMobility::Movable);
+    Flare->SetRelativeLocationAndRotation(FVector(-3.778501041, Side.FlareY, -0.457967289), FRotator(-90., 0., 0.));
+    Flare->AddElement(Material, nullptr, false, 20.f, 300.f, nullptr);
 }
 
 // An estimated offset belongs to this body shape. Do not leak it to another mesh on the same rig.
@@ -202,34 +263,52 @@ bool HasSharedSkeleton(const FPlan& Plan)
     return false;
 }
 
-bool Apply(UBlueprint* BP, const FPlan& Plan, const FVector (&Positions)[2], UTextureLightProfile* Profile, FText& Message)
+bool Apply(UBlueprint* BP, const FPlan& Plan, const FVector (&Positions)[2], UTextureLightProfile* Profile,
+           UMaterialInterface* FlareMaterial, FText& Message)
 {
     const bool bLocalPlacement = Plan.NeedsPlacement() && HasSharedSkeleton(Plan);
     USimpleConstructionScript* SCS = BP->SimpleConstructionScript;
     const bool bWasDirty = BP->GetPackage()->IsDirty();
-    FScopedTransaction Transaction(INVTEXT("创建载具前大灯"));
-    USCS_Node* NewNodes[2]{};
+    FScopedTransaction Transaction(INVTEXT("创建载具前大灯和光晕"));
+    USCS_Node* NewLights[2]{};
+    USCS_Node* NewFlares[2]{};
 
-    // Stage both templates before touching any existing node, socket or asset.
+    // Prepare every missing template before attaching anything or writing sockets.
+    TArray<USCS_Node*, TInlineAllocator<4>> Staged;
+    auto Stage = [&](UClass* Type, FName Name) -> USCS_Node*
+    {
+        USCS_Node* Node = SCS->CreateNode(Type, Name);
+        if (Node && Node->ComponentTemplate)
+        {
+            Staged.Add(Node);
+            if (Node->GetVariableName() == Name && Node->ComponentTemplate->IsA(Type))
+                return Node;
+        }
+        for (USCS_Node* Pending : Staged)
+            Pending->ComponentTemplate->Rename(nullptr, GetTransientPackage(),
+                REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty);
+        Transaction.Cancel();
+        BP->GetPackage()->SetDirtyFlag(bWasDirty);
+        Message = FText::Format(INVTEXT("无法创建组件 {0}，已取消本次操作。"), FText::FromName(Name));
+        return nullptr;
+    };
     for (int32 I = 0; I < 2; ++I)
     {
         const FSide& Side = Plan.Sides[I];
-        if (Side.Light)
-            continue;
-        USCS_Node* Node = NewNodes[I] = SCS->CreateNode(USpotLightComponent::StaticClass(), Side.Variable);
-        auto* Spot = Node ? Cast<USpotLightComponent>(Node->ComponentTemplate) : nullptr;
-        if (!Spot || Node->GetVariableName() != Side.Variable)
+        if (!Side.Light)
         {
-            for (USCS_Node* Staged : NewNodes)
-                if (Staged && Staged->ComponentTemplate)
-                    Staged->ComponentTemplate->Rename(nullptr, GetTransientPackage(),
-                        REN_DontCreateRedirectors | REN_NonTransactional | REN_DoNotDirty);
-            Transaction.Cancel();
-            BP->GetPackage()->SetDirtyFlag(bWasDirty);
-            Message = FText::Format(INVTEXT("无法创建组件 {0}，已取消本次操作。"), FText::FromName(Side.Variable));
-            return false;
+            NewLights[I] = Stage(USpotLightComponent::StaticClass(), Side.Variable);
+            if (!NewLights[I])
+                return false;
+            SetDefaults(CastChecked<USpotLightComponent>(NewLights[I]->ComponentTemplate), Side, Profile);
         }
-        SetDefaults(Spot, Profile);
+        if (!Side.bHasFlare)
+        {
+            NewFlares[I] = Stage(UMaterialBillboardComponent::StaticClass(), Side.FlareName);
+            if (!NewFlares[I])
+                return false;
+            SetFlareDefaults(CastChecked<UMaterialBillboardComponent>(NewFlares[I]->ComponentTemplate), Side, FlareMaterial);
+        }
     }
 
     const bool bChangeBP = Plan.Sides[0].NeedsEdit() || Plan.Sides[1].NeedsEdit();
@@ -265,7 +344,7 @@ bool Apply(UBlueprint* BP, const FPlan& Plan, const FVector (&Positions)[2], UTe
                 Plan.Skeleton->Sockets.Add(Socket);
             Changed.AddUnique(Owner->GetName());
         }
-        if (USCS_Node* Node = NewNodes[I])
+        if (USCS_Node* Node = NewLights[I])
         {
             Node->SetParent(Plan.Body);
             Node->AttachToName = Side.Socket;
@@ -285,12 +364,27 @@ bool Apply(UBlueprint* BP, const FPlan& Plan, const FVector (&Positions)[2], UTe
                 Side.Light->ComponentTags.AddUnique(HeadTag);
             }
         }
+        if (USCS_Node* Flare = NewFlares[I])
+        {
+            USCS_Node* Parent = NewLights[I] ? NewLights[I] : Side.Node;
+            if (Parent && Parent->GetSCS() == SCS)
+                Parent->AddChildNode(Flare);
+            else
+            {
+                // Inherited and native parents are referenced by a root node in this SCS.
+                if (Parent)
+                    Flare->SetParent(Parent);
+                else
+                    Flare->SetParent(Side.Light);
+                SCS->AddNode(Flare);
+            }
+        }
     }
     if (bChangeBP)
         FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
     else
         BP->BroadcastChanged();
-    Message = FText::Format(INVTEXT("已补齐左右前大灯。请手动保存 {0}。"), FText::FromString(FString::Join(Changed, TEXT("、"))));
+    Message = FText::Format(INVTEXT("已补齐左右前大灯和光晕。请手动保存 {0}。"), FText::FromString(FString::Join(Changed, TEXT("、"))));
     return true;
 }
 }
@@ -334,10 +428,12 @@ bool WyCreateHeadlights(UBlueprint* Blueprint, FText& Message)
         Plan = Current;
     }
     UTextureLightProfile* Profile = Plan.NeedsProfile() ? LoadObject<UTextureLightProfile>(nullptr, ProfilePath) : nullptr;
-    if (Plan.NeedsProfile() && !Profile)
+    UMaterialInterface* FlareMaterial = Plan.NeedsFlareMaterial() ? LoadObject<UMaterialInterface>(nullptr, FlarePath) : nullptr;
+    if ((Plan.NeedsProfile() && !Profile) || (Plan.NeedsFlareMaterial() && !FlareMaterial))
     {
-        Message = INVTEXT("无法加载 /Game/Vehicle/CommonVH/IES/IES_SportCar，未修改蓝图和挂点。");
+        const TCHAR* Missing = Plan.NeedsProfile() && !Profile ? ProfilePath : FlarePath;
+        Message = FText::Format(INVTEXT("无法加载 {0}，未修改蓝图和挂点。"), FText::FromString(Missing));
         return false;
     }
-    return Apply(Blueprint, Plan, Positions, Profile, Message);
+    return Apply(Blueprint, Plan, Positions, Profile, FlareMaterial, Message);
 }

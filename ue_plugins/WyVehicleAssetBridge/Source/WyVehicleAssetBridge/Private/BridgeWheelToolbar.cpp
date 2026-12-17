@@ -76,7 +76,7 @@ void AddHeadlightsEntry(FToolMenuSection& Section)
     if (!bEditable)
         Reason = LOCTEXT("ReadOnly", "当前蓝图处于只读或调试状态。");
     else if (bAvailable && Reason.IsEmpty())
-        Reason = LOCTEXT("CreateHeadlightsTip", "为当前车辆补齐左右前大灯和对应的骨骼插槽。");
+        Reason = LOCTEXT("CreateHeadlightsTip", "补齐左右前大灯、灯下光晕和骨骼插槽，保留已有组件的手调参数。");
 
     Section.AddMenuEntry("WyCreateHeadlights", LOCTEXT("CreateHeadlights", "创建灯光"), Reason, FSlateIcon(),
         FUIAction(FExecuteAction::CreateLambda([Editor, Blueprint]()
