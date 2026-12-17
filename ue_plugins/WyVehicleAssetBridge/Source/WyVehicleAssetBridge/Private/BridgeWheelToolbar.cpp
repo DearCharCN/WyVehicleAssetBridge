@@ -1,5 +1,6 @@
 #include "BridgeWheelToolbar.h"
 #include "BridgeVehicleBlueprint.h"
+#include "BridgeVehicleLights.h"
 #include "BridgeWheelBindings.h"
 #include "BlueprintEditor.h"
 #include "BlueprintEditorContext.h"
@@ -61,6 +62,37 @@ void AddWheelPositions(UToolMenu* Menu, EWyWheelPart Part)
     }
 }
 
+void AddHeadlightsEntry(FToolMenuSection& Section)
+{
+    const UBlueprintEditorToolMenuContext* Context = Section.FindContext<UBlueprintEditorToolMenuContext>();
+    if (!Context || !Context->GetBlueprintObj())
+        return;
+
+    const TWeakObjectPtr<UBlueprint> Blueprint = Context->GetBlueprintObj();
+    const TWeakPtr<FBlueprintEditor> Editor = Context->BlueprintEditor;
+    FText Reason;
+    const bool bEditable = CanEdit(Editor, Blueprint);
+    const bool bAvailable = bEditable && WyCanCreateHeadlights(Blueprint.Get(), Reason);
+    if (!bEditable)
+        Reason = LOCTEXT("ReadOnly", "当前蓝图处于只读或调试状态。");
+    else if (bAvailable && Reason.IsEmpty())
+        Reason = LOCTEXT("CreateHeadlightsTip", "为当前车辆补齐左右前大灯和对应的骨骼插槽。");
+
+    Section.AddMenuEntry("WyCreateHeadlights", LOCTEXT("CreateHeadlights", "创建灯光"), Reason, FSlateIcon(),
+        FUIAction(FExecuteAction::CreateLambda([Editor, Blueprint]()
+        {
+            if (!CanEdit(Editor, Blueprint))
+                return;
+            FText Message;
+            WyCreateHeadlights(Blueprint.Get(), Message);
+            if (!Message.IsEmpty())
+                FSlateNotificationManager::Get().AddNotification(FNotificationInfo(Message));
+        }), FCanExecuteAction::CreateLambda([Editor, Blueprint, bAvailable]()
+        {
+            return bAvailable && CanEdit(Editor, Blueprint);
+        })));
+}
+
 void OpenVehiclePreview(const FToolMenuContext& MenuContext)
 {
     const UBlueprintEditorToolMenuContext* Context = MenuContext.FindContext<UBlueprintEditorToolMenuContext>();
@@ -112,7 +144,7 @@ void AddVehicleButton(FToolMenuSection& Section, FSlateIcon VehicleToolsIcon)
         FNewToolMenuWidget::CreateLambda([](const FToolMenuContext& MenuContext)
         {
             return UToolMenus::Get()->GenerateWidget(WheelMenuName, MenuContext);
-        }), LOCTEXT("VehicleTools", "望月载具工具"), LOCTEXT("CreateVehicleParts", "预览当前车辆，或创建轮毂、轮胎或刹车钳。"),
+        }), LOCTEXT("VehicleTools", "望月载具工具"), LOCTEXT("CreateVehicleParts", "预览当前车辆，或创建轮毂、轮胎、刹车钳和前大灯。"),
         VehicleToolsIcon);
     Entry.ToolBarData.LabelOverride = FText::GetEmpty();
     Section.AddEntry(Entry);
@@ -136,6 +168,7 @@ void WyRegisterWheelToolbar(const FSlateIcon& VehicleToolsIcon)
         FNewToolMenuDelegate::CreateStatic(&AddWheelPositions, EWyWheelPart::Tire));
     Section.AddSubMenu("WyCreateBrake", LOCTEXT("Brake", "创建 Brake"), FText::GetEmpty(),
         FNewToolMenuDelegate::CreateStatic(&AddWheelPositions, EWyWheelPart::Brake));
+    Menu->AddSection("Lights").AddDynamicEntry("WyHeadlightsContext", FNewToolMenuSectionDelegate::CreateStatic(&AddHeadlightsEntry));
     Menu->AddSection("Preview").AddDynamicEntry("WyPreviewContext", FNewToolMenuSectionDelegate::CreateStatic(&AddVehiclePreviewEntry));
     ExtendWheelToolbar("AssetEditor.BlueprintEditor.ToolBar.GraphName", "Debugging", VehicleToolsIcon);
     ExtendWheelToolbar("AssetEditor.BlueprintEditor.ToolBar.DefaultsName", "Settings", VehicleToolsIcon);
