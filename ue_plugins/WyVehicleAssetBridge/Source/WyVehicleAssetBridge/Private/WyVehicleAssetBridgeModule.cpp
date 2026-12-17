@@ -758,12 +758,13 @@ class FWyVehicleAssetBridgeModule final : public IModuleInterface
     {
         FToolMenuOwnerScoped Owner(this);
         ConnectionStatus.Register();
-        WyRegisterWheelToolbar();
+        const FSlateIcon VehicleToolsIcon(VehicleToolsStyle->GetStyleSetName(), "VehicleTools", "VehicleTools");
+        WyRegisterWheelToolbar(VehicleToolsIcon);
         UToolMenu* ToolsMenu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Tools");
         ToolsMenu->FindOrAddSection("WyVehicleTools").AddMenuEntry(
             "WyVehicleAssetBridge.OpenVehicleTools", VehicleToolsTitle(),
             NSLOCTEXT("WyVehicleAssetBridge", "OpenVehicleToolsTip", "打开当前载具的编辑工具"),
-            FSlateIcon(VehicleToolsStyle->GetStyleSetName(), "VehicleTools", "VehicleTools"),
+            VehicleToolsIcon,
             FUIAction(FExecuteAction::CreateRaw(this, &FWyVehicleAssetBridgeModule::OpenVehicleTools)));
     }
     void Close(FSocket*& Socket)

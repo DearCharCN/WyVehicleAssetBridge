@@ -1,4 +1,6 @@
 #pragma once
 
-void WyRegisterWheelToolbar();
+struct FSlateIcon;
+
+void WyRegisterWheelToolbar(const FSlateIcon& VehicleToolsIcon);
 void WyUnregisterWheelMenu();

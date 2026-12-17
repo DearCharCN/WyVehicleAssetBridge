@@ -4,8 +4,14 @@
 #include "BlueprintEditor.h"
 #include "BlueprintEditorContext.h"
 #include "Engine/Blueprint.h"
+#include "Framework/Docking/TabManager.h"
 #include "Framework/Notifications/NotificationManager.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/OutputDeviceRedirector.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
+#include "Serialization/JsonWriter.h"
 #include "Styling/AppStyle.h"
+#include "Textures/SlateIcon.h"
 #include "ToolMenus.h"
 #include "Widgets/Notifications/SNotificationList.h"
 
@@ -55,7 +61,48 @@ void AddWheelPositions(UToolMenu* Menu, EWyWheelPart Part)
     }
 }
 
-void AddWheelButton(FToolMenuSection& Section)
+void OpenVehiclePreview(const FToolMenuContext& MenuContext)
+{
+    const UBlueprintEditorToolMenuContext* Context = MenuContext.FindContext<UBlueprintEditorToolMenuContext>();
+    UBlueprint* Asset = Context ? Context->GetBlueprintObj() : nullptr;
+    if (!WyIsVehicleBlueprint(Asset))
+        return;
+
+    // Resolve on click so packaging the bridge does not require the project's editor module.
+    IConsoleObject* Object = IConsoleManager::Get().FindConsoleObject(TEXT("WYWebEditor.Open"));
+    IConsoleCommand* Command = Object ? Object->AsCommand() : nullptr;
+    FString Payload;
+    auto Writer = TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Payload);
+    Writer->WriteObjectStart();
+    Writer->WriteValue(TEXT("path"), Asset->GetPathName());
+    Writer->WriteObjectEnd();
+    if (!Writer->Close() || !Command || !FGlobalTabmanager::Get()->HasTabSpawner(TEXT("WYWebEditor.vehicle-preview")) ||
+        !Command->Execute({TEXT("vehicle-preview"), TEXT("preview.open"), Payload}, nullptr, *GLog))
+    {
+        FSlateNotificationManager::Get().AddNotification(FNotificationInfo(
+            LOCTEXT("PreviewUnavailable", "无法打开载具预览器，请检查工程的 WYEditor 和载具预览器页面是否已发布。")));
+    }
+}
+
+void AddVehiclePreviewEntry(FToolMenuSection& Section)
+{
+    // Older project builds still extend this menu themselves.
+    UToolMenu* Definition = UToolMenus::Get()->FindMenu(WheelMenuName);
+    if (Definition && Definition->FindSection(TEXT("WYPreview.vehicle-preview")))
+        return;
+
+    const UBlueprintEditorToolMenuContext* Context = Section.FindContext<UBlueprintEditorToolMenuContext>();
+    UBlueprint* Blueprint = Context ? Context->GetBlueprintObj() : nullptr;
+    if (!WyIsVehicleBlueprint(Blueprint))
+        return;
+
+    Section.AddMenuEntry("WYPreview.vehicle-preview.Open", LOCTEXT("OpenVehiclePreview", "打开载具预览器"),
+        LOCTEXT("OpenVehiclePreviewTip", "在载具预览器中查看当前车辆。"),
+        FSlateIcon(FAppStyle::GetAppStyleSetName(), TEXT("Icons.Visibility")),
+        FToolMenuExecuteAction::CreateStatic(&OpenVehiclePreview));
+}
+
+void AddVehicleButton(FToolMenuSection& Section, FSlateIcon VehicleToolsIcon)
 {
     const UBlueprintEditorToolMenuContext* Context = Section.FindContext<UBlueprintEditorToolMenuContext>();
     if (!Context || !WyIsVehicleBlueprint(Context->GetBlueprintObj()))
@@ -65,31 +112,33 @@ void AddWheelButton(FToolMenuSection& Section)
         FNewToolMenuWidget::CreateLambda([](const FToolMenuContext& MenuContext)
         {
             return UToolMenus::Get()->GenerateWidget(WheelMenuName, MenuContext);
-        }), LOCTEXT("WheelParts", "车轮部件"), LOCTEXT("CreateParts", "为当前车辆创建轮毂、轮胎或刹车钳组件。"),
-        FSlateIcon(FAppStyle::GetAppStyleSetName(), "ClassIcon.StaticMeshComponent"));
+        }), LOCTEXT("VehicleTools", "望月载具工具"), LOCTEXT("CreateVehicleParts", "预览当前车辆，或创建轮毂、轮胎或刹车钳。"),
+        VehicleToolsIcon);
     Entry.ToolBarData.LabelOverride = FText::GetEmpty();
     Section.AddEntry(Entry);
 }
 
-void ExtendWheelToolbar(FName ToolbarName, FName AfterSection)
+void ExtendWheelToolbar(FName ToolbarName, FName AfterSection, const FSlateIcon& VehicleToolsIcon)
 {
     UToolMenu* Toolbar = UToolMenus::Get()->ExtendMenu(ToolbarName);
     Toolbar->AddSection("WyVehicleWheelTools", FText::GetEmpty(), FToolMenuInsert(AfterSection, EToolMenuInsertType::After))
-        .AddDynamicEntry("WyWheelPartsContext", FNewToolMenuSectionDelegate::CreateStatic(&AddWheelButton));
+        .AddDynamicEntry("WyWheelPartsContext", FNewToolMenuSectionDelegate::CreateStatic(&AddVehicleButton, VehicleToolsIcon));
 }
 }
 
-void WyRegisterWheelToolbar()
+void WyRegisterWheelToolbar(const FSlateIcon& VehicleToolsIcon)
 {
-    FToolMenuSection& Section = UToolMenus::Get()->RegisterMenu(WheelMenuName)->AddSection("Parts");
+    UToolMenu* Menu = UToolMenus::Get()->RegisterMenu(WheelMenuName);
+    FToolMenuSection& Section = Menu->AddSection("Parts");
     Section.AddSubMenu("WyCreateHub", LOCTEXT("Hub", "创建 Hub"), FText::GetEmpty(),
         FNewToolMenuDelegate::CreateStatic(&AddWheelPositions, EWyWheelPart::Hub));
     Section.AddSubMenu("WyCreateTire", LOCTEXT("Tire", "创建 Tire"), FText::GetEmpty(),
         FNewToolMenuDelegate::CreateStatic(&AddWheelPositions, EWyWheelPart::Tire));
     Section.AddSubMenu("WyCreateBrake", LOCTEXT("Brake", "创建 Brake"), FText::GetEmpty(),
         FNewToolMenuDelegate::CreateStatic(&AddWheelPositions, EWyWheelPart::Brake));
-    ExtendWheelToolbar("AssetEditor.BlueprintEditor.ToolBar.GraphName", "Debugging");
-    ExtendWheelToolbar("AssetEditor.BlueprintEditor.ToolBar.DefaultsName", "Settings");
+    Menu->AddSection("Preview").AddDynamicEntry("WyPreviewContext", FNewToolMenuSectionDelegate::CreateStatic(&AddVehiclePreviewEntry));
+    ExtendWheelToolbar("AssetEditor.BlueprintEditor.ToolBar.GraphName", "Debugging", VehicleToolsIcon);
+    ExtendWheelToolbar("AssetEditor.BlueprintEditor.ToolBar.DefaultsName", "Settings", VehicleToolsIcon);
 }
 
 void WyUnregisterWheelMenu()
